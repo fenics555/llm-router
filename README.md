@@ -55,6 +55,7 @@ GitHub: `github.com/fenics555/llm-router` (приватный). В контур�
 | Динамический реестр провайдеров | `settings\settings.json` (Ollama, Strata, llama.cpp, облачные OpenAI-совместимые), новый провайдер = одна строка |
 | Статистика | `stats.json`: запросы, переключения памяти, ошибки, по провайдерам |
 | Лог | `D:\AI\log\llm_router\` (fallback `log\` рядом) |
+| Авто-ротация логов | при старте и раз в 24 ч: удал `.log`/`.txt` старше 7 дней; активный лог >10 МБ → `.old` (перезапись предыдущего) |
 
 ## БЫСТРЫЙ СТАРТ
 1. `copy settings.example.json settings\settings.json` (фактический `settings.json` в git не идёт).

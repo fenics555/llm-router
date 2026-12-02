@@ -58,6 +58,28 @@ def log(line):
     except Exception:  # noqa: BLE001
         pass
 
+def _auto_rotate_logs(max_days=7, max_mb=10):
+    try:
+        os.makedirs(LOG_DIR, exist_ok=True)
+        cutoff = time.time() - max_days * 86400
+        active = os.path.join(LOG_DIR, "llm_router.log")
+        for name in os.listdir(LOG_DIR):
+            if not name.endswith((".log", ".txt")):
+                continue
+            path = os.path.join(LOG_DIR, name)
+            try:
+                if os.path.isfile(path) and os.path.getmtime(path) < cutoff:
+                    os.remove(path)
+            except OSError:
+                continue
+        try:
+            if os.path.isfile(active) and os.path.getsize(active) > max_mb * 1024 * 1024:
+                os.replace(active, os.path.join(LOG_DIR, "llm_router.old"))
+        except OSError:
+            pass
+    except Exception:  # noqa: BLE001
+        pass
+
 STATS_PATH = os.path.join(HERE, "stats.json")
 
 def bump(event, provider=""):
@@ -690,6 +712,13 @@ def main():
     srv = ThreadingHTTPServer(("127.0.0.1", PORT), Router)
     log("LLM_ROUTER LISTEN 127.0.0.1:%d default=%s providers=%s"
         % (PORT, S.get("default_provider"), ",".join(S.get("providers") or {})))
+    _auto_rotate_logs()
+
+    def rotator():
+        while not os.path.isfile(STOP_FILE):
+            time.sleep(86400)
+            _auto_rotate_logs()
+    threading.Thread(target=rotator, daemon=True).start()
 
     def stopper():
         while True:

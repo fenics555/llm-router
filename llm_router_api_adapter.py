@@ -261,53 +261,7 @@ def h_health_check(cmd):
     return {"ok": True, "health": res}
 
 def h_hw_stats(cmd):
-    import ctypes
-    ram = {"total_mb": -1, "avail_mb": -1, "load_pct": -1}
-    try:
-        class GMS(ctypes.Structure):
-            _fields_ = [("dwLength", ctypes.c_uint32), ("dwMemoryLoad", ctypes.c_uint32),
-                        ("ullTotalPhys", ctypes.c_uint64), ("ullAvailPhys", ctypes.c_uint64)]
-        g = GMS()
-        g.dwLength = ctypes.sizeof(GMS)
-        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(g)):
-            ram = {"total_mb": g.ullTotalPhys // 1048576, "avail_mb": g.ullAvailPhys // 1048576,
-                   "load_pct": g.dwMemoryLoad}
-    except Exception:  # noqa: BLE001
-        pass
-    if ram["total_mb"] < 0:
-        try:
-            p0 = subprocess.run(["powershell", "-NoProfile", "-Command",
-                                 "Get-CimInstance Win32_OperatingSystem | Select-Object "
-                                 "TotalVisibleMemorySize,FreePhysicalMemory | "
-                                 "ConvertTo-Json -Compress"], capture_output=True,
-                                text=True, timeout=15)
-            j0 = json.loads(p0.stdout)
-            ram = {"total_mb": int(j0.get("TotalVisibleMemorySize") or 0) // 1024,
-                   "avail_mb": int(j0.get("FreePhysicalMemory") or 0) // 1024,
-                   "load_pct": -1}
-        except Exception:  # noqa: BLE001
-            pass
-    cpu = -1
-    procs = []
-    try:
-        p = subprocess.run(["powershell", "-NoProfile", "-Command",
-                            "(Get-CimInstance Win32_Processor | Measure-Object -Property "
-                            "LoadPercentage -Average).Average"], capture_output=True,
-                           text=True, timeout=15)
-        cpu = int(float(p.stdout.strip()))
-        p2 = subprocess.run(["powershell", "-NoProfile", "-Command",
-                             "Get-Process -ErrorAction SilentlyContinue | Where-Object "
-                             "{$_.ProcessName -match 'ollama|strata|llama|pythonw'} | "
-                             "Select-Object -First 12 Id,ProcessName,@{n='Priority';e={[string]"
-                             "$_.PriorityClass}} | ConvertTo-Json -Compress"],
-                            capture_output=True, text=True, timeout=15)
-        if p2.stdout.strip():
-            j = json.loads(p2.stdout)
-            procs = j if isinstance(j, list) else [j]
-    except Exception:  # noqa: BLE001
-        pass
-    return {"ok": True, "vram_used_mib": engine.vram_used_mib(), "ram": ram,
-            "cpu_pct": cpu, "processes": procs, "control_port": engine.live_control_port()}
+    return engine.hw_stats(cmd)
 
 def h_probe_chat(cmd):
     """Микро-запрос 'ping' БЕЗ загрузки моделей (правило Волны 2): только живой бэкенд."""

@@ -30,6 +30,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 HERE = os.path.dirname(os.path.abspath(__file__))
 SETTINGS_PATH = os.path.join(HERE, "settings", "settings.json")
 STOP_FILE = os.path.join(HERE, "ROUTER_STOP")
+CNW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 LOCK = threading.Lock()
 _DLOG = os.path.join("D:", os.sep, "AI", "log")
 LOG_DIR = os.path.join(_DLOG, "llm_router") if os.path.isdir(_DLOG) else os.path.join(HERE, "log")
@@ -126,7 +127,7 @@ def vram_used_mib():
     try:
         p = subprocess.run(["nvidia-smi", "--query-gpu=memory.used",
                             "--format=csv,noheader,nounits"], capture_output=True,
-                           text=True, timeout=10)
+                           text=True, timeout=10, creationflags=CNW)
         return int(p.stdout.strip().splitlines()[0])
     except Exception:  # noqa: BLE001
         return -1
@@ -165,20 +166,93 @@ def evict_ollama():
         log("evict_ollama: %s" % exc)
         return None
 
-def engine_processes():
-    """Только процессы движка (strata.exe / rustingstrata.exe); UI (strata-desktop/-vision)
-    и control (pythonw) не трогаем."""
+def ram_stats():
+    """RAM нативно (ctypes), без внешнего powershell."""
+    import ctypes
+    class GMS(ctypes.Structure):
+        _fields_ = [("dwLength", ctypes.c_uint32), ("dwMemoryLoad", ctypes.c_uint32),
+                    ("ullTotalPhys", ctypes.c_uint64), ("ullAvailPhys", ctypes.c_uint64),
+                    ("ullTotalPageFile", ctypes.c_uint64), ("ullAvailPageFile", ctypes.c_uint64),
+                    ("ullTotalVirtual", ctypes.c_uint64), ("ullAvailVirtual", ctypes.c_uint64),
+                    ("ullAvailExtendedVirtual", ctypes.c_uint64)]
     try:
-        p = subprocess.run(["powershell", "-NoProfile", "-Command",
-                            "Get-Process -Name strata,rustingstrata -ErrorAction SilentlyContinue | "
-                            "Select-Object Id,ProcessName | ConvertTo-Json -Compress"],
-                           capture_output=True, text=True, timeout=10)
-        if not p.stdout.strip():
-            return []
-        j = json.loads(p.stdout)
-        return j if isinstance(j, list) else [j]
+        g = GMS()
+        g.dwLength = ctypes.sizeof(GMS)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(g)):
+            return {"total_mb": g.ullTotalPhys // 1048576, "avail_mb": g.ullAvailPhys // 1048576,
+                    "load_pct": g.dwMemoryLoad}
+    except Exception:  # noqa: BLE001
+        pass
+    return {"total_mb": -1, "avail_mb": -1, "load_pct": -1}
+
+_FT_BASE = [None]
+
+def cpu_pct():
+    """CPU нативно: delta GetSystemTimes между опросами (1-й опрос — -1)."""
+    import ctypes
+    class FT(ctypes.Structure):
+        _fields_ = [("lo", ctypes.c_uint32), ("hi", ctypes.c_uint32)]
+    def snap():
+        i, u, k = FT(), FT(), FT()
+        if not ctypes.windll.kernel32.GetSystemTimes(ctypes.byref(i), ctypes.byref(u),
+                                                      ctypes.byref(k)):
+            return None
+        return [int(x.hi) << 32 | int(x.lo) for x in (i, u, k)]
+    cur = snap()
+    if cur is None:
+        return -1
+    prev = _FT_BASE[0]
+    _FT_BASE[0] = cur
+    if prev is None:
+        return -1
+    di, du, dk = cur[0] - prev[0], cur[1] - prev[1], cur[2] - prev[2]
+    total = di + du + dk
+    return int(round(100.0 * (du + dk) / total)) if total > 0 else -1
+
+def engine_processes():
+    """Движки через tasklist (CNW — окно не мелькает) + PriorityClass нативно.
+    Показываем только движки: strata/rustingstrata/ollama/llama-server;
+    UI (strata-desktop/-vision) и control (pythonw) не показываем."""
+    import csv
+    import ctypes
+    from ctypes import wintypes
+    PRIO = {0x10: "BelowNormal", 0x20: "Normal", 0x40: "AboveNormal",
+            0x80: "High", 0x100: "Idle", 0x200: "Realtime", 0x4000: "Background"}
+    ENGINES = {"strata.exe", "rustingstrata.exe", "ollama.exe", "llama-server.exe"}
+    kernel32 = ctypes.windll.kernel32
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.GetPriorityClass.argtypes = [wintypes.HANDLE]
+    kernel32.GetPriorityClass.restype = wintypes.DWORD
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    try:
+        p = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True,
+                           timeout=10, creationflags=CNW)
+        stdout = p.stdout.decode("utf-8", "replace")
     except Exception:  # noqa: BLE001
         return []
+    out = []
+    for row in csv.reader(stdout.splitlines()):
+        if not row:
+            continue
+        name = row[0].strip().lower()
+        if name in ENGINES:
+            try:
+                pid = int(row[1])
+            except ValueError:
+                continue
+            prio = "—"
+            h = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+            if h:
+                prio = PRIO.get(int(kernel32.GetPriorityClass(h)), "—")
+                kernel32.CloseHandle(h)
+            out.append({"Id": pid, "ProcessName": name[:-4], "Priority": prio})
+    return out
+
+def hw_stats(cmd=None):
+    return {"ok": True, "vram_used_mib": vram_used_mib(), "ram": ram_stats(),
+            "cpu_pct": cpu_pct(), "processes": engine_processes(),
+            "control_port": live_control_port()}
 
 def stop_strata():
     """Гасить движок Strata через живой control-порт: engine/stop или native unload.
@@ -211,7 +285,7 @@ def stop_strata():
             pid = pr.get("Id")
             try:
                 subprocess.run(["taskkill", "/F", "/PID", str(pid)],
-                               capture_output=True, timeout=15)
+                               capture_output=True, timeout=15, creationflags=CNW)
                 killed.append("%s(%s)" % (pid, pr.get("ProcessName")))
             except Exception as exc:  # noqa: BLE001
                 log("stop_strata kill %s: %s" % (pid, exc))
@@ -226,7 +300,7 @@ def low_prio():
         return
     try:
         subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
-                        "-File", script], timeout=15)
+                        "-File", script], timeout=15, creationflags=CNW)
     except Exception as exc:  # noqa: BLE001
         log("low_prio: %s" % exc)
 
@@ -251,7 +325,7 @@ def start_backend(provider):
         return False
     import shutil
     exe = shutil.which(exe) or exe
-    flags = getattr(subprocess, "DETACHED_PROCESS", 0)
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
     try:
         subprocess.Popen([exe, "serve" if provider == "ollama" else ""],
                          cwd=cfg.get("cwd") or None, stdin=subprocess.DEVNULL,

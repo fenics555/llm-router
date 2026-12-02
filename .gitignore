@@ -1,0 +1,13 @@
+# llm_router — репозиторий дома (класс Г)
+api/in/*
+api/out/*
+!api/in/.gitkeep
+!api/out/.gitkeep
+_pre/*
+__pycache__/
+*.bak*
+stats.json
+# секреты: живые настройки с ключами не в git — только шаблон без ключей
+settings/settings.json
+settings/settings.json.pre_*
+.env

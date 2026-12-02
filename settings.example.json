@@ -1,0 +1,26 @@
+{
+  "program": "llm_router",
+  "class": "Г",
+  "version": "V1.0",
+  "port": 11510,
+  "control_ports": [47831, 8791],
+  "vram_wait_mib": 1600,
+  "ollama_base": "http://127.0.0.1:11434",
+  "ollama_keep_alive": "1h",
+  "native_instances_dir": "%USERPROFILE%\\.strata\\data\\native-instances",
+  "kilo_jsonc": "%USERPROFILE%\\.config\\kilo\\kilo.jsonc",
+  "low_prio_script": "C:\\PATH\\TO\\strata_low_prio.ps1",
+  "auto_start_ollama": true,
+  "providers": {
+    "ollama": {"type": "ollama", "base": "http://127.0.0.1:11434", "auto_start": true, "cloud": false},
+    "strata": {"type": "openai", "base": "http://127.0.0.1:18500", "key": "ВСТАВЬ_КЛЮЧ_ИЛИ_Используй_native", "key_source": "native", "cloud": false},
+    "llamacpp": {"type": "openai", "base": "http://127.0.0.1:8081", "exe": "llama-server", "cwd": "PATH\\TO\\llamacpp", "auto_start": false, "cloud": false},
+    "deepseek": {"type": "openai", "base": "https://api.deepseek.com", "key_env": "DEEPSEEK_API_KEY", "cloud": true}
+  },
+  "model_routing": {},
+  "default_provider": "ollama",
+  "log_dir": "log",
+  "keep_out": 200,
+  "poll": 0.02,
+  "idle_max": 0.5
+}

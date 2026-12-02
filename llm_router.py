@@ -1,0 +1,551 @@
+# -*- coding: utf-8 -*-
+r"""llm_router.py — ЕДИНЫЙ автономный AI-роутер дома (класс Г, программа №20).
+
+Наследник stand_gateway.py (логика перенесена, оригинал — в _pre\). Вход один:
+HTTP-порт из settings (11510): OpenAI-совместимый /v1/models, /v1/chat/completions;
+Ollama-совместимый /api/tags, /api/chat, /api/generate, /api/version, /api/ps;
+управление: /gateway/status. Файловый API — llm_router_api.py + адаптер.
+
+МЕНЕДЖЕР ПАМЯТИ (Mutual Exclusion, одна тяжёлая модель на дом):
+ - запрос к Strata -> выгрузить активную модель Ollama (keep_alive=0, сверка /api/ps),
+   затем загрузить Strata (живой control-порт из [47831, 8791], ждать VRAM), BelowNormal;
+ - запрос к Ollama/llama.cpp -> погасить Strata (control-порт, engine/stop или native
+   unload), ждать освобождения VRAM, потом работать с Ollama/llama-server.
+Новый провайдер = одна строка в settings (type: ollama|openai, cloud, auto_start).
+
+СТОП: файл ROUTER_STOP рядом с программой или api-команда model_switch(apply) без — нет.
+Запуск: python -X utf8 llm_router.py
+"""
+import datetime
+import json
+import os
+import re
+import subprocess
+import threading
+import time
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SETTINGS_PATH = os.path.join(HERE, "settings", "settings.json")
+STOP_FILE = os.path.join(HERE, "ROUTER_STOP")
+LOCK = threading.Lock()
+_DLOG = os.path.join("D:", os.sep, "AI", "log")
+LOG_DIR = os.path.join(_DLOG, "llm_router") if os.path.isdir(_DLOG) else os.path.join(HERE, "log")
+
+def load_settings():
+    try:
+        with open(SETTINGS_PATH, "r", encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception as exc:  # noqa: BLE001
+        return {"error": "settings: %s" % exc}
+
+S = load_settings()
+PORT = int(S.get("port", 11510))
+
+def log(line):
+    s = "[%s] %s" % (datetime.datetime.now().strftime("%H:%M:%S"), line)
+    try:
+        os.makedirs(LOG_DIR, exist_ok=True)
+        with open(os.path.join(LOG_DIR, "llm_router.log"), "a", encoding="utf-8") as fh:
+            fh.write(s + "\n")
+    except OSError:
+        pass
+    try:
+        print(s, flush=True)
+    except Exception:  # noqa: BLE001
+        pass
+
+STATS_PATH = os.path.join(HERE, "stats.json")
+
+def bump(event, provider=""):
+    try:
+        st = json.load(open(STATS_PATH, encoding="utf-8")) if os.path.isfile(STATS_PATH) else {}
+    except Exception:  # noqa: BLE001
+        st = {}
+    st[event] = st.get(event, 0) + 1
+    if provider:
+        bp = st.setdefault("by_provider", {})
+        bp[provider] = bp.get(provider, 0) + 1
+    try:
+        with open(STATS_PATH, "w", encoding="utf-8", newline="") as fh:
+            json.dump(st, fh, ensure_ascii=False)
+    except OSError:
+        pass
+
+def read_stats():
+    try:
+        return json.load(open(STATS_PATH, encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return {}
+
+def _req(url, body=None, timeout=30, headers=None):
+    data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
+    hdr = {"Content-Type": "application/json"}
+    if headers:
+        hdr.update(headers)
+    req = urllib.request.Request(url, data=data, headers=hdr)
+    return urllib.request.urlopen(req, timeout=timeout)
+
+def _json_get(url, timeout=10, headers=None):
+    with _req(url, timeout=timeout, headers=headers) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+def alive(url, timeout=1):
+    try:
+        return _json_get(url, timeout=timeout) is not None
+    except Exception:  # noqa: BLE001
+        return False
+
+def strata_key():
+    """Вечный ключ Strata: из native-instance JSON (fix из плана), env — override."""
+    d = os.path.expandvars(str(S.get("native_instances_dir", "")))
+    try:
+        files = sorted(os.listdir(d))
+        if files:
+            with open(os.path.join(d, files[-1]), "r", encoding="utf-8") as fh:
+                key = str(json.load(fh).get("api_key") or "")
+                if key:
+                    return key
+    except Exception:  # noqa: BLE001
+        pass
+    return str(S.get("key") or "") or os.environ.get("STRATA_GATEWAY_KEY", "")
+
+def auth():
+    return {"Authorization": "Bearer %s" % strata_key()}
+
+def live_control_port():
+    """Живой control-порт Strata из списка [47831, 8791] по порядку."""
+    for p in S.get("control_ports", [47831, 8791]):
+        if alive("http://127.0.0.1:%d/api/native" % p, timeout=2):
+            return p
+    return None
+
+def vram_used_mib():
+    try:
+        p = subprocess.run(["nvidia-smi", "--query-gpu=memory.used",
+                            "--format=csv,noheader,nounits"], capture_output=True,
+                           text=True, timeout=10)
+        return int(p.stdout.strip().splitlines()[0])
+    except Exception:  # noqa: BLE001
+        return -1
+
+def wait_vram(deadline_s=60):
+    limit = int(S.get("vram_wait_mib", 1600))
+    t0 = time.time()
+    while time.time() - t0 < deadline_s:
+        used = vram_used_mib()
+        if used < 0 or used <= limit:
+            return used
+        time.sleep(3)
+    return vram_used_mib()
+
+def ollama_active_model():
+    try:
+        data = _json_get(S["ollama_base"] + "/api/ps", timeout=5)
+        models = data.get("models") or []
+        if models:
+            return models[0].get("name") or models[0].get("model")
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+def evict_ollama():
+    """Выгрузить активную модель Ollama: keep_alive=0 (закон: Ollama живёт только по keep_alive)."""
+    active = ollama_active_model()
+    if not active:
+        return None
+    try:
+        _req(S["ollama_base"] + "/api/generate",
+            {"model": active, "prompt": "", "keep_alive": 0}, timeout=20)
+        log("evict_ollama: %s -> keep_alive=0" % active)
+        return active
+    except Exception as exc:  # noqa: BLE001
+        log("evict_ollama: %s" % exc)
+        return None
+
+def stop_strata():
+    """Гасить движок Strata через живой control-порт: engine/stop или native unload + ждать VRAM."""
+    p = live_control_port()
+    if not p:
+        return False
+    base = "http://127.0.0.1:%d" % p
+    try:
+        _req(base + "/api/engine/stop", body={}, headers=auth())
+        log("stop_strata: engine/stop on %d" % p)
+    except Exception:  # noqa: BLE001
+        try:
+            st = _json_get(base + "/api/native", headers=auth())
+            for i in st.get("instances") or []:
+                try:
+                    _req(base + "/api/native/instances/%s/unload" % i.get("id"),
+                         body={}, headers=auth())
+                except Exception:  # noqa: BLE001
+                    pass
+            log("stop_strata: native unload on %d" % p)
+        except Exception as exc:  # noqa: BLE001
+            log("stop_strata: %s" % exc)
+            return False
+    wait_vram()
+    return True
+
+def low_prio():
+    script = S.get("low_prio_script")
+    if not script:
+        return
+    try:
+        subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                        "-File", script], timeout=15)
+    except Exception as exc:  # noqa: BLE001
+        log("low_prio: %s" % exc)
+
+def wait_port(url, seconds=60):
+    t0 = time.time()
+    while time.time() - t0 < seconds:
+        if alive(url, timeout=1):
+            return True
+        time.sleep(2)
+    return False
+
+def start_backend(provider):
+    """Автоподъём Ollama при простое; llama-server — по настройке auto_start."""
+    cfg = S["providers"].get(provider) or {}
+    if cfg.get("cloud"):
+        return True
+    base = cfg.get("base", "")
+    if alive(base + "/api/version") or alive(base + "/v1/models"):
+        return True
+    exe = "ollama" if provider == "ollama" else cfg.get("exe", "")
+    if not exe or not (provider == "ollama" or cfg.get("auto_start")):
+        return False
+    import shutil
+    exe = shutil.which(exe) or exe
+    flags = getattr(subprocess, "DETACHED_PROCESS", 0)
+    try:
+        subprocess.Popen([exe, "serve" if provider == "ollama" else ""],
+                         cwd=cfg.get("cwd") or None, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         creationflags=flags)
+    except Exception as exc:  # noqa: BLE001
+        log("start_backend %s: %s" % (provider, exc))
+        return False
+    return wait_port(base + ("/api/version" if cfg.get("type") == "ollama" else "/v1/models"))
+
+def ensure_memory(provider):
+    """Mutual Exclusion: одна тяжёлая модель в памяти (64 ГБ RAM + 16 ГБ VRAM)."""
+    cfg = S.get("providers", {}).get(provider) or {}
+    if cfg.get("cloud") or not cfg.get("enabled", True):
+        return
+    with LOCK:
+        if provider == "strata":
+            if evict_ollama():
+                bump("mem_switches", "ollama->strata")
+        elif live_control_port():
+            if stop_strata():
+                bump("mem_switches", "strata->%s" % provider)
+
+def ensure_strata_loaded(model):
+    p = live_control_port()
+    if not p:
+        return
+    base = "http://127.0.0.1:%d" % p
+    st = _json_get(base + "/api/native", headers=auth())
+    insts = st.get("instances") or []
+    loaded = next((i.get("model") for i in insts if i.get("status") == "ready"), None)
+    if loaded == model:
+        return
+    for i in insts:
+        try:
+            _req(base + "/api/native/instances/%s/unload" % i.get("id"),
+                 body={}, headers=auth())
+        except Exception:  # noqa: BLE001
+            pass
+    wait_vram()
+    try:
+        with _req(base + "/api/native/operations",
+                  body={"kind": "load", "args": {"model": model}},
+                  headers=auth(), timeout=30) as jr:
+            jid = (json.loads(jr.read().decode("utf-8")) or {}).get("id")
+        deadline = time.time() + 300
+        while time.time() < deadline:
+            st = _json_get(base + "/api/native", headers=auth())
+            j = next((x for x in (st.get("jobs") or []) if x.get("id") == jid), None)
+            if j and j.get("state") in ("done", "error", "cancelled"):
+                log("load %s: %s" % (model, j.get("state")))
+                break
+            time.sleep(2)
+    except Exception as exc:  # noqa: BLE001
+        log("ensure_strata_loaded: %s" % exc)
+    _sync_kilo_key()
+    low_prio()
+
+def _sync_kilo_key():
+    key = strata_key()
+    p = os.path.expandvars(str(S.get("kilo_jsonc", "")))
+    if not key or not p:
+        return
+    try:
+        with open(p, "r", encoding="utf-8") as fh:
+            txt = fh.read()
+        new, n = re.subn(r'("apiKey"\s*:\s*")[^"]*(")', r"\g<1>%s\g<2>" % key, txt, count=1)
+        if n and new != txt:
+            with open(p + ".bak", "w", encoding="utf-8") as fh:
+                fh.write(txt)
+            with open(p, "w", encoding="utf-8") as fh:
+                fh.write(new)
+            log("kilo.jsonc key synced")
+    except Exception as exc:  # noqa: BLE001
+        log("sync_kilo_key: %s" % exc)
+
+def route_provider(model):
+    providers = S.get("providers", {})
+    if isinstance(model, str) and ":" in model:
+        pre, rest = model.split(":", 1)
+        if pre in providers and providers[pre].get("enabled", True):
+            return pre, rest
+    p = (S.get("model_routing") or {}).get(str(model or ""))
+    p = p or S.get("default_provider", "ollama")
+    return p, model
+
+def provider_headers(name):
+    cfg = S["providers"].get(name) or {}
+    key = str(cfg.get("key") or "") or (os.environ.get(cfg.get("key_env", ""), ""))
+    if name == "strata":
+        key = key or strata_key()
+    return {"Authorization": "Bearer %s" % key} if key else {}
+
+def models_list():
+    models = []
+    for name, cfg in (S.get("providers") or {}).items():
+        try:
+            if cfg.get("type") == "ollama":
+                data = _json_get(cfg["base"] + "/api/tags", timeout=5)
+                for m in data.get("models") or []:
+                    models.append({"name": "%s:%s" % (name, m.get("name")),
+                                   "provider": name, "model": m.get("name")})
+            else:
+                data = _json_get(cfg["base"] + "/v1/models", timeout=5,
+                                 headers=provider_headers(name))
+                for m in data.get("data") or []:
+                    models.append({"name": "%s:%s" % (name, m.get("id")),
+                                   "provider": name, "model": m.get("id")})
+        except Exception as exc:  # noqa: BLE001
+            models.append({"name": "%s:(недоступен)" % name, "provider": name,
+                           "error": str(exc)[:120]})
+    return models
+
+def router_status():
+    return {"program": "llm_router", "version": S.get("version"), "port": PORT,
+            "default": S.get("default_provider"),
+            "control_port": live_control_port(),
+            "vram_used_mib": vram_used_mib(),
+            "ollama_active": ollama_active_model(),
+            "providers": [{"name": n, "type": c.get("type"), "base": c.get("base"),
+                           "cloud": bool(c.get("cloud")),
+                           "available": bool(c.get("cloud") or
+                                             alive(c["base"] + ("/api/version"
+                                                if c.get("type") == "ollama"
+                                                else "/v1/models"), 2))}
+                          for n, c in (S.get("providers") or {}).items()]}
+
+def to_openai(body):
+    opts = body.get("options") or {}
+    msgs = body.get("messages")
+    if msgs is None and body.get("prompt") is not None:
+        msgs = [{"role": "user", "content": body["prompt"]}]
+    o = {"model": body.get("model"), "messages": msgs or [],
+         "stream": bool(body.get("stream"))}
+    for src, dst in (("temperature", "temperature"), ("top_p", "top_p"),
+                     ("num_predict", "max_tokens"), ("seed", "seed")):
+        if src in opts:
+            o[dst] = opts[src]
+    return o
+
+def _key(cfg, name):
+    return provider_headers(name).get("Authorization")
+
+def _sse_to_ndjson(resp, model):
+    for raw in resp:
+        line = raw.decode("utf-8", "replace").strip()
+        if not line.startswith("data:"):
+            continue
+        payload = line[5:].strip()
+        if payload == "[DONE]":
+            break
+        try:
+            d = json.loads(payload)
+        except Exception:  # noqa: BLE001
+            continue
+        delta = ((d.get("choices") or [{}])[0]).get("delta") or {}
+        c = delta.get("content") or ""
+        th = delta.get("reasoning_content") or delta.get("reasoning") or delta.get("thinking") or ""
+        if c or th:
+            msg = {"role": "assistant", "content": c}
+            if th:
+                msg["thinking"] = th
+            yield (json.dumps({"model": model, "message": msg, "done": False},
+                              ensure_ascii=False) + "\n").encode("utf-8")
+    yield (json.dumps({"model": model, "message": {"role": "assistant", "content": ""},
+                       "done": True, "done_reason": "stop"}, ensure_ascii=False)
+           + "\n").encode("utf-8")
+
+def handle_chat(body, client_fmt):
+    """client_fmt: 'openai' (/v1/chat/completions) или 'ollama' (/api/chat, /api/generate)."""
+    provider, clean = route_provider(body.get("model"))
+    cfg = S["providers"].get(provider) or {}
+    base = cfg.get("base", "")
+    bump("requests", provider)
+    ensure_memory(provider)
+    if provider == "strata":
+        ensure_strata_loaded(clean)
+    elif not cfg.get("cloud"):
+        if not start_backend(provider):
+            return 503, "application/json; charset=utf-8", [json.dumps(
+                {"error": "%s не поднят" % provider}, ensure_ascii=False).encode("utf-8")]
+    o = to_openai({**body, "model": clean})
+    hdr = dict(provider_headers(provider))
+    stream = bool(body.get("stream"))
+    if cfg.get("type") == "ollama":
+        ep = "/api/chat" if client_fmt == "ollama" or o.get("messages") else "/api/generate"
+        r = _req(base + ep, {**o, "stream": stream}, headers=hdr)
+        if stream and client_fmt == "ollama":
+            return 200, "application/x-ndjson; charset=utf-8", r
+        data = json.loads(r.read().decode("utf-8"))
+        if client_fmt == "openai":
+            return 200, "application/json; charset=utf-8", [json.dumps(
+                {"model": o["model"], "choices": [{"message": {"role": "assistant",
+                 "content": (data.get("message") or {}).get("content") or ""},
+                 "finish_reason": data.get("done_reason") or "stop"}],
+                 "usage": {"prompt_tokens": data.get("prompt_eval_count") or 0,
+                           "completion_tokens": data.get("eval_count") or 0}},
+                ensure_ascii=False).encode("utf-8")]
+        return 200, "application/json; charset=utf-8", [json.dumps(
+            data, ensure_ascii=False).encode("utf-8")]
+    resp = _req(base + "/v1/chat/completions", o, headers=hdr)
+    if stream:
+        if client_fmt == "openai":
+            return 200, "text/event-stream; charset=utf-8", resp
+        return 200, "application/x-ndjson; charset=utf-8", _sse_to_ndjson(resp, o["model"])
+    data = json.loads(resp.read().decode("utf-8"))
+    if client_fmt == "openai":
+        return 200, "application/json; charset=utf-8", [json.dumps(
+            data, ensure_ascii=False).encode("utf-8")]
+    ch = (data.get("choices") or [{}])[0]
+    u = data.get("usage") or {}
+    return 200, "application/json; charset=utf-8", [json.dumps(
+        {"model": o["model"],
+         "message": {"role": "assistant",
+                     "content": (ch.get("message") or {}).get("content") or ""},
+         "done": True, "done_reason": ch.get("finish_reason") or "stop",
+         "prompt_eval_count": u.get("prompt_tokens") or 0,
+         "eval_count": u.get("completion_tokens") or 0},
+        ensure_ascii=False).encode("utf-8")]
+
+class Router(BaseHTTPRequestHandler):
+    def _json(self, obj, code=200):
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):  # noqa: N802
+        global S
+        S = load_settings()
+        path = self.path.split("?")[0].rstrip("/")
+        if path in ("/api/tags", "/v1/models", "/models"):
+            m = models_list()
+            self._json({"models": m,
+                        "data": [{"id": x.get("name"), "object": "model"} for x in m]})
+        elif path == "/api/version":
+            self._json({"version": "llm_router/" + str(S.get("version", "V1.0"))})
+        elif path == "/gateway/status":
+            self._json(router_status())
+        elif path == "/api/ps":
+            try:
+                self._json(_json_get(S["ollama_base"] + "/api/ps", timeout=5))
+            except Exception as exc:  # noqa: BLE001
+                self._json({"error": str(exc)[:150]}, 503)
+        elif path in ("", "/"):
+            self._json({"ok": True, "program": "llm_router",
+                        "default": S.get("default_provider"),
+                        "providers": list(S.get("providers") or {})})
+        else:
+            self._json({"error": "not found"}, 404)
+
+    def do_POST(self):  # noqa: N802
+        global S
+        S = load_settings()
+        path = self.path.split("?")[0].rstrip("/")
+        n = int(self.headers.get("Content-Length") or 0)
+        try:
+            body = json.loads((self.rfile.read(n) or b"").decode("utf-8")) or {}
+        except Exception:  # noqa: BLE001
+            body = {}
+        if os.path.isfile(STOP_FILE):
+            self._json({"error": "ROUTER_STOP: роутер остановлен"}, 503)
+            return
+        if path == "/api/embeddings":
+            try:
+                resp = _req(S["ollama_base"] + "/api/embeddings", body, timeout=60)
+                self._json(json.loads(resp.read().decode("utf-8")))
+            except Exception as exc:  # noqa: BLE001
+                self._json({"error": "embeddings: %s" % str(exc)[:150]}, 503)
+            return
+        fmt = "openai" if path == "/v1/chat/completions" else "ollama"
+        if path not in ("/v1/chat/completions", "/api/chat", "/api/generate"):
+            self._json({"error": "unknown endpoint"}, 404)
+            return
+        log("POST %s model=%s" % (path, body.get("model")))
+        try:
+            code, ctype, chunks = handle_chat(body, fmt)
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            for ch in chunks:
+                self.wfile.write(ch)
+        except urllib.error.HTTPError as exc:
+            detail = ""
+            try:
+                detail = exc.read().decode("utf-8", "replace")[:200]
+            except Exception:  # noqa: BLE001
+                pass
+            bump("errors")
+            log("upstream %s: %s" % (exc.code, detail))
+            self._json({"error": {"code": exc.code, "detail": detail}}, exc.code)
+        except Exception as exc:  # noqa: BLE001
+            bump("errors")
+            log("router error: %s" % exc)
+            self._json({"error": str(exc)[:200]}, 500)
+
+    def log_message(self, fmt, *args):  # noqa: A003
+        return
+
+def main():
+    if os.path.isfile(STOP_FILE):
+        os.remove(STOP_FILE)
+    srv = ThreadingHTTPServer(("127.0.0.1", PORT), Router)
+    log("LLM_ROUTER LISTEN 127.0.0.1:%d default=%s providers=%s"
+        % (PORT, S.get("default_provider"), ",".join(S.get("providers") or {})))
+
+    def stopper():
+        while True:
+            if os.path.isfile(STOP_FILE):
+                log("LLM_ROUTER STOP по файлу ROUTER_STOP")
+                srv.shutdown()
+                break
+            time.sleep(2)
+    threading.Thread(target=stopper, daemon=True).start()
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        log("LLM_ROUTER STOP (KeyboardInterrupt)")
+    finally:
+        srv.server_close()
+
+if __name__ == "__main__":
+    main()

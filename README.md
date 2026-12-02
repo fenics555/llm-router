@@ -1,7 +1,10 @@
 # llm_router — единый автономный AI-роутер дома (класс Г, программа №20)
 
-**Обновлено:** 02.12.2026 · Полный каталог: `agent\dev\PROGRAM_REGISTRY.md`
-Наследник `AGENT_SETTINGS\checks\stand_gateway.py` (логика перенесена; оригинал — в `_pre\`).
+Единная точка входа LLM для CreoAgent, Kilo Code, Cline и субагентов: HTTP-порт
+**11510** (Ollama- и OpenAI-совместимый) + файловый API `api\in|out` + менеджер памяти
+«одна тяжёлая модель на дом». Наследник `stand_gateway.py` (логика перенесена, оригинал — `_pre\`).
+GitHub: `github.com/fenics555/llm-router` (приватный). В контуре автосинка дома:
+`GIT_SYNC_SETTINGS_ALL.bat` + `git_sync.py` + задача планировщика `router-sync`.
 
 ## 🔌 API: УПРАВЛЕНИЕ БЕЗ ВСПОМОГАТЕЛЬНЫХ СКРИПТОВ (V1.0, 02.12.2026)
 
@@ -10,46 +13,103 @@
 
 - **Каркас:** `llm_router_api.py` — транспорт `in|out`, поток, реестр команд, `schema`, ротор `out`
   (keep_out=200), `_purge_stale_in(600)`, турбо-poll 0.02 (закон писаря — чистит каркас сам).
-- **Адаптер:** `llm_router_api_adapter.py` — 22 команды:
-  read: `status`, `models_list`, `log_list`, `log_tail` (фильтр), `settings_get`, `health_check`
-  (пинг+latency+ключи), `hw_stats` (VRAM/RAM/CPU%/процессы движков с PriorityClass), `stats_get`
-  (счётчики запросов, переключений памяти, ошибок);
-  write (только `"apply": true`, автобэкап `settings.json.pre_<метка>`): `provider_add`,
-  `provider_edit`, `provider_delete`, `provider_toggle`, `model_switch`, `route_add`, `route_edit`,
-  `route_delete`, `settings_set`, `config_backup`, `config_restore`, `memory_free`, `probe_chat`
-  (микро-`ping` с замером tok/s, без загрузки моделей в VRAM), `log_clean` (старше `days`).
+- **Адаптер:** `llm_router_api_adapter.py` — 22 команды + `schema` (полный справочник ниже).
 - **Вход:** `llm_router_api.bat` (батник-сервер, окна нет).
 - **Безопасность:** read свободно; write — только с флагом `"apply": true`; настройки — только
   через реестр программы, с бэкапом `settings.json.pre_<метка>` перед записью.
-- **Пример:** `{"cmd": "model_switch", "provider": "strata", "apply": true}` → `{"ok": true, ...}`.
 
-## ДВИЖОК (для ИИ и скриптов)
-Запуск: `python -X utf8 llm_router.py` → слушает `127.0.0.1:11510` (порт из `settings\settings.json`).
-- Ollama-совместимый вход: `/api/chat`, `/api/generate`, `/api/tags`, `/api/version`, `/api/ps`.
-- OpenAI-совместимый вход: `/v1/models`, `/v1/chat/completions`.
-- Управление: `/gateway/status`, `/` (корень). Стоп: файл `ROUTER_STOP` рядом с программой.
+---
 
-## МЕНЕДЖЕР ПАМЯТИ (Mutual Exclusion: одна тяжёлая модель на дом)
-- Запрос к Strata: выгрузка активной модели Ollama (`keep_alive=0`, сверка `/api/ps`) → загрузка
-  Strata через живой control-порт из `[47831, 8791]` (перебор, `engine/stop` или native unload,
-  ожидание VRAM ≤ `vram_wait_mib`) → `BelowNormal` (`strata_low_prio.ps1`).
-- Запрос к Ollama/llama.cpp: гашение Strata через живой control-порт, ожидание освобождения VRAM.
-- Облачные провайдеры (OpenAI-совместимые, напр. DeepSeek) памяти не занимают.
+## СОДЕРЖАНИЕ
+- [Архитектура](#архитектура)
+- [Возможности](#возможности)
+- [Быстрый старт](#быстрый-старт)
+- [HTTP-примеры](#http-примеры)
+- [Справочник 23 команд API](#справочник-23-команд-api-apininout)
+- [Перенос](#перенос)
 
-## ПРОВАЙДЕРЫ (динамический реестр в `settings\settings.json`)
-`ollama` (11434, автоподъём при простое), `strata` (18500, авточтение ключа из native-instance,
-sync `kilo.jsonc`), `llamacpp` (`D:\AI\llamacpp\`, llama-server), `deepseek` (cloud).
-Маршрутизация: префикс `provider:model` или таблица `model_routing`, дефолт — `default_provider`.
+## АРХИТЕКТУРА
+
+```
+Клиенты (CreoAgent, Kilo Code, Cline, субагенты)
+        │  Ollama-API (/api/chat, /api/generate, /api/tags, /api/embeddings)
+        │  OpenAI-API (/v1/chat/completions, /v1/models)
+        ▼
+   llm_router :11510  ── файловый API api\in|out (23 команды)
+        │ маршрут: префикс "provider:model" → таблица model_routing → default_provider
+        ▼
+   ┌────────────┬────────────┬────────────┬────────────┐
+ Ollama 11434  Strata 18500  llama.cpp    Cloud        │
+ (автоподъём)  (ключ из      8081         (DeepSeek и │
+              native-instance)             др.)        │
+        └── Mutual Exclusion: одна тяжёлая модель в памяти ──┘
+          control-порты Strata: [47831, 8791] — живой определяется перебором
+```
+
+## ВОЗМОЖНОСТИ
+| Что | Как |
+|---|---|
+| Менеджер памяти (Mutual Exclusion, 64 ГБ RAM + 16 ГБ VRAM) | Запрос к Strata: выгрузка Ollama (`keep_alive=0`, сверка `/api/ps`) → загрузка Strata; запрос к Ollama/llama.cpp: гашение Strata (`engine/stop`, при VRAM>4 ГБ за 6 с — kill процесса движка, UI/control не трогать) |
+| Авточтение ключа Strata | из свежего `native-instances\*.json`, синхронизация `apiKey` в `kilo.jsonc` |
+| Автоприоритет | `BelowNormal` через `strata_low_prio.ps1` после загрузки Strata |
+| Динамический реестр провайдеров | `settings\settings.json` (Ollama, Strata, llama.cpp, облачные OpenAI-совместимые), новый провайдер = одна строка |
+| Статистика | `stats.json`: запросы, переключения памяти, ошибки, по провайдерам |
+| Лог | `D:\AI\log\llm_router\` (fallback `log\` рядом) |
+
+## БЫСТРЫЙ СТАРТ
+1. `copy settings.example.json settings\settings.json` (фактический `settings.json` в git не идёт).
+2. `python -X utf8 llm_router.py` → слушает 11510. Стоп: файл `ROUTER_STOP` рядом.
+3. Файловый API: `llm_router_api.bat`.
+4. Клиенты: `llm_url = http://127.0.0.1:11510` (CreoAgent: настройка `llm_url`, фолбэк на 11434 при недоступности роутера).
+
+## HTTP-ПРИМЕРЫ
+```bash
+# OpenAI-клиент
+curl http://127.0.0.1:11510/v1/chat/completions -H "Content-Type: application/json" \
+  -d '{"model":"strata:qwen3.8-flash-next-iq2_xs","messages":[{"role":"user","content":"ping"}]}'
+# Ollama-клиент
+curl http://127.0.0.1:11510/api/chat -H "Content-Type: application/json" \
+  -d '{"model":"gemma4:26b","messages":[{"role":"user","content":"ping"}],"stream":true}'
+```
+
+## СПРАВОЧНИК 23 КОМАНД API (`api\in|out`)
+Формат: `{"cmd":"<имя>", ...поля}` → `{"ok":true, ...}`. Write-команды — только с `"apply":true`
+(без него — честный отказ `dry_run`), с автобэкапом `settings.json.pre_<метка>`.
+
+| # | Команда | Чтение/запись | Поля | Пример |
+|---|---|---|---|---|
+| 1 | `schema` | read | — | `{"cmd":"schema"}` |
+| 2 | `status` | read | — | `{"cmd":"status"}` |
+| 3 | `models_list` | read | — | `{"cmd":"models_list"}` |
+| 4 | `log_list` | read | — | `{"cmd":"log_list"}` |
+| 5 | `log_tail` | read | `lines`, `filter` | `{"cmd":"log_tail","lines":20,"filter":"stop_strata"}` |
+| 6 | `settings_get` | read | — | `{"cmd":"settings_get"}` |
+| 7 | `health_check` | read | — | пинг всех провайдеров + latency + ключи |
+| 8 | `hw_stats` | read | — | VRAM (nvidia-smi), RAM, CPU%, процессы движков с PriorityClass |
+| 9 | `stats_get` | read | — | счётчики запросов/переключений/ошибок |
+| 10 | `settings_set` | write | `values` | `{"cmd":"settings_set","values":{"vram_wait_mib":1200},"apply":true}` |
+| 11 | `provider_add` | write | `name`,`type`,`base`,`key`/`key_env`,`auto_start`,`cloud` | `{"cmd":"provider_add","name":"deepseek2","type":"openai","base":"https://api...","apply":true}` |
+| 12 | `provider_edit` | write | `name` + поля | `{"cmd":"provider_edit","name":"strata","base":"http://127.0.0.1:18500","apply":true}` |
+| 13 | `provider_delete` | write | `name` | чистит и маршруты этого провайдера |
+| 14 | `provider_toggle` | write | `name`,`enabled` | `{"cmd":"provider_toggle","name":"llamacpp","enabled":false,"apply":true}` |
+| 15 | `model_switch` | write | `provider`,`model`(опц.) | `{"cmd":"model_switch","provider":"strata","apply":true}` |
+| 16 | `route_add` | write | `model`,`provider` | `{"cmd":"route_add","model":"gemma4:26b","provider":"ollama","apply":true}` |
+| 17 | `route_edit` | write | `model`,`provider` | маршрут должен существовать |
+| 18 | `route_delete` | write | `model` | — |
+| 19 | `config_backup` | write | — | `{"cmd":"config_backup","apply":true}` |
+| 20 | `config_restore` | write | `backup`(или самый старый) | `{"cmd":"config_restore","backup":"settings.json.pre_20261202_204521_00","apply":true}` |
+| 21 | `memory_free` | write | `target` (ollama\|strata) | `{"cmd":"memory_free","target":"strata","apply":true}` |
+| 22 | `probe_chat` | write | `provider`,`model` | микро-`ping` с замером tok/s, БЕЗ загрузки моделей |
+| 23 | `log_clean` | write | `days` (7) | уборка старых логов |
 
 ## ПЕРЕНОС
-Папка копируется целиком (движок + bat + README + settings). Жёсткий путь дома — только для
+Папка копируется целиком (движок + bat + README + пример настроек). Жёсткий путь дома — только для
 лога (`D:\AI\log\llm_router\`, fallback `log\` рядом). Проверка автономности:
 `python -c "import tool_contract as t; print(t.problems(r'<папка>'))"` → 0 ошибок.
-`.gitignore`: `api/in/`, `api/out/`, `__pycache__/`, `_pre/`.
+Секреты: `settings\settings.json` и `stats.json` в git не идут (`.gitignore`), носится
+`settings.example.json` без ключей.
 
-## НАЗНАЧЕНИЕ
-Единая точка входа LLM для CreoAgent, Kilo Code, Cline и субагентов (строго 1 локальная
-генерация за ход). CREOSON/Creo не требует. Отдельный GitHub-репозиторий — по решению владельца
-(Волна 2).
+## СТАТУС
+STATUS: PASSED (пробы PROBE_LR_LIVE 12/12, PROBE_LR_LIVE2 15/15, 02.12.2026; `py_compile` OK;
+`tool_contract` — 0 ошибок; контур автосинка: задача `router-sync`)
 
-STATUS: PASSED (проба PROBE_LR_LIVE OK 12/12, 02.12.2026)

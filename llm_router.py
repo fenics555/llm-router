@@ -165,8 +165,25 @@ def evict_ollama():
         log("evict_ollama: %s" % exc)
         return None
 
+def engine_processes():
+    """Только процессы движка (strata.exe / rustingstrata.exe); UI (strata-desktop/-vision)
+    и control (pythonw) не трогаем."""
+    try:
+        p = subprocess.run(["powershell", "-NoProfile", "-Command",
+                            "Get-Process -Name strata,rustingstrata -ErrorAction SilentlyContinue | "
+                            "Select-Object Id,ProcessName | ConvertTo-Json -Compress"],
+                           capture_output=True, text=True, timeout=10)
+        if not p.stdout.strip():
+            return []
+        j = json.loads(p.stdout)
+        return j if isinstance(j, list) else [j]
+    except Exception:  # noqa: BLE001
+        return []
+
 def stop_strata():
-    """Гасить движок Strata через живой control-порт: engine/stop или native unload + ждать VRAM."""
+    """Гасить движок Strata через живой control-порт: engine/stop или native unload.
+    Если VRAM не вернулся к норме за 6 с (>4 ГБ) — принудительно завершаем висящий
+    процесс движка (не трогая UI/control) и ждём освобождения до 15 с."""
     p = live_control_port()
     if not p:
         return False
@@ -187,8 +204,21 @@ def stop_strata():
         except Exception as exc:  # noqa: BLE001
             log("stop_strata: %s" % exc)
             return False
-    wait_vram()
-    return True
+    time.sleep(6)
+    if vram_used_mib() > 4096:
+        killed = []
+        for pr in engine_processes():
+            pid = pr.get("Id")
+            try:
+                subprocess.run(["taskkill", "/F", "/PID", str(pid)],
+                               capture_output=True, timeout=15)
+                killed.append("%s(%s)" % (pid, pr.get("ProcessName")))
+            except Exception as exc:  # noqa: BLE001
+                log("stop_strata kill %s: %s" % (pid, exc))
+        if killed:
+            log("stop_strata: kill движка: %s" % ",".join(killed))
+        return wait_vram(deadline_s=15) >= 0
+    return wait_vram()
 
 def low_prio():
     script = S.get("low_prio_script")

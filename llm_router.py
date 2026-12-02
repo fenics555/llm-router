@@ -392,6 +392,24 @@ def to_openai(body):
             o[dst] = opts[src]
     return o
 
+def ui_dispatch(cmd):
+    """HTTP-мост к реестру команд адаптера (тот же закон писаря: write только с apply)."""
+    import llm_router_api_adapter as ad
+    api = ad.build_api()
+    name = str(cmd.get("cmd") or "")
+    entry = api.commands.get(name)
+    if entry is None:
+        return {"ok": False, "error": "unknown cmd", "known": sorted(api.commands)}
+    handler, read = entry
+    if not read and cmd.get("apply") is not True:
+        return {"ok": False, "dry_run": True, "error": "write-команда: нужен apply: true"}
+    try:
+        res = handler(cmd)
+    except Exception as exc:  # noqa: BLE001
+        res = {"ok": False, "error": str(exc)[:200]}
+    return res if isinstance(res, dict) and "ok" in res else {"ok": True, "result": res}
+
+
 def _key(cfg, name):
     return provider_headers(name).get("Authorization")
 
@@ -499,7 +517,40 @@ class Router(BaseHTTPRequestHandler):
                 self._json(_json_get(S["ollama_base"] + "/api/ps", timeout=5))
             except Exception as exc:  # noqa: BLE001
                 self._json({"error": str(exc)[:150]}, 503)
+        elif path == "/ui/hw":
+            self._json(ui_dispatch({"cmd": "hw_stats"}))
+        elif path == "/ui/logs":
+            q = self.path.split("?", 1)[1] if "?" in self.path else ""
+            lines_n, flt = 50, ""
+            for kv in q.split("&"):
+                if kv.startswith("lines="):
+                    lines_n = min(int(kv[6:]), 200)
+                elif kv.startswith("filter="):
+                    flt = kv[7:].replace("%20", " ")
+            try:
+                with open(os.path.join(LOG_DIR, "llm_router.log"), "r", encoding="utf-8") as fh:
+                    rows = fh.read().splitlines()
+            except OSError:
+                rows = []
+            if flt:
+                rows = [r for r in rows if flt.lower() in r.lower()]
+            self._json({"ok": True, "log": rows[-lines_n:]})
         elif path in ("", "/"):
+            html = os.path.join(HERE, "ui", "index.html")
+            if os.path.isfile(html):
+                try:
+                    with open(html, "rb") as fh:
+                        page = fh.read()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Access-Control-Allow-Origin", "*")
+                    self.send_header("Content-Length", str(len(page)))
+                    self.end_headers()
+                    self.wfile.write(page)
+                except OSError as exc:  # noqa: BLE001
+                    self._json({"error": "ui: %s" % exc}, 500)
+                return
             self._json({"ok": True, "program": "llm_router",
                         "default": S.get("default_provider"),
                         "providers": list(S.get("providers") or {})})
@@ -517,6 +568,10 @@ class Router(BaseHTTPRequestHandler):
             body = {}
         if os.path.isfile(STOP_FILE):
             self._json({"error": "ROUTER_STOP: роутер остановлен"}, 503)
+            return
+        if path == "/ui/cmd":
+            log("POST /ui/cmd cmd=%s" % body.get("cmd"))
+            self._json(ui_dispatch(body))
             return
         if path == "/api/embeddings":
             try:

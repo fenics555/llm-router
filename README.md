@@ -15,6 +15,14 @@ GitHub: `github.com/fenics555/llm-router` (приватный). В контур�
   (keep_out=200), `_purge_stale_in(600)`, турбо-poll 0.02 (закон писаря — чистит каркас сам).
 - **Адаптер:** `llm_router_api_adapter.py` — 22 команды + `schema` (полный справочник ниже).
 - **Вход:** `llm_router_api.bat` (батник-сервер, окна нет).
+- **Самодиагностика (`self_test`, 03.12.2026):** `fast` — сухой чек-лист за ~2 с без VRAM (порт `11510`,
+  HTTP-ручки `/gateway/status`, `/v1/models`, `/api/tags`, `/ui/hw`, датчики CPU/GPU/VRAM/RAM, бинарники и пути
+  всех провайдеров, свежий ключ Strata по `mtime`, лог-каталог, ротор `api\in|out`); `full` — живой тест
+  (`apply:true`): подъём и ожидание каждого не-облачного провайдера + VRAM. HTTP-ручка: `GET /api/self_test?mode=fast`
+  (или `POST /api/self_test {"mode":"full","apply":true}`). В витрине `11510` — панель «Самодиагностика» с чек-листом
+  зелёных/красных.
+- **Витрина управляет железом:** у каждого провайдера (Ollama/llama.cpp/Strata) — индикатор красный/зелёный и кнопка
+  «Запустить/Остановить» (`server_control`); у каждой модели — «Загрузить/Выгрузить» (`model_switch`/`model_unload`).
 - **Безопасность:** read свободно; write — только с флагом `"apply": true`; настройки — только
   через реестр программы, с бэкапом `settings.json.pre_<метка>` перед записью.
 
@@ -102,6 +110,7 @@ curl http://127.0.0.1:11510/api/chat -H "Content-Type: application/json" \
 | 21 | `memory_free` | write | `target` (ollama\|strata) | `{"cmd":"memory_free","target":"strata","apply":true}` |
 | 22 | `probe_chat` | write | `provider`,`model` | микро-`ping` с замером tok/s, БЕЗ загрузки моделей |
 | 23 | `log_clean` | write | `days` (7) | уборка старых логов |
+| 24 | `self_test` | read (`full` — только с `apply:true`) | `mode` (fast\|full) | `{"cmd":"self_test","mode":"fast"}` |
 
 ## ПЕРЕНОС
 Папка копируется целиком (движок + bat + README + пример настроек). Жёсткий путь дома — только для

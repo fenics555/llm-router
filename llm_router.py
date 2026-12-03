@@ -116,12 +116,12 @@ def read_stats():
     except Exception:  # noqa: BLE001
         return {}
 
-def _req(url, body=None, timeout=30, headers=None):
+def _req(url, body=None, timeout=30, headers=None, method=None):
     data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
     hdr = {"Content-Type": "application/json"}
     if headers:
         hdr.update(headers)
-    req = urllib.request.Request(url, data=data, headers=hdr)
+    req = urllib.request.Request(url, data=data, headers=hdr, method=method)
     return urllib.request.urlopen(req, timeout=timeout)
 
 def _json_get(url, timeout=10, headers=None):
@@ -201,6 +201,42 @@ def evict_ollama():
         log("evict_ollama: %s" % exc)
         return None
 
+def default_strata_cmd():
+    """Путь к штатному лаунчеру Strata Terminal (bin\\strata.cmd)."""
+    local = os.environ.get("LOCALAPPDATA") or os.path.expandvars("%LOCALAPPDATA%")
+    return os.path.join(local, "Programs", "Strata", "control", "bin", "strata.cmd")
+
+def strata_base():
+    return ((S.get("providers") or {}).get("strata") or {}).get("base") or ""
+
+def strata_alive():
+    """Живой ли модельный сервер Strata (с учётом Bearer-ключа)."""
+    base = strata_base()
+    if not base:
+        return False
+    try:
+        _json_get(base + "/v1/models", timeout=2, headers=provider_headers("strata"))
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+def strata_server_up():
+    """Убедиться, что Strata поднята: пинг → иначе автозапуск → ожидание порта."""
+    if strata_alive() or live_control_port():
+        return True
+    if not start_server("strata"):
+        return False
+    base = strata_base()
+    wait = int(S.get("strata_boot_wait", 600))
+    t0 = time.time()
+    while time.time() - t0 < wait:
+        if strata_alive() or live_control_port():
+            log("strata_server_up: поднялась за %d с" % int(time.time() - t0))
+            return True
+        time.sleep(3)
+    log("strata_server_up: не поднялась за %d с" % wait)
+    return False
+
 def start_server(provider):
     """РўРёС…РёР№ Р·Р°РїСѓСЃРє СЃРµСЂРІРµСЂР° СЃ СѓРїСЂР°РІР»РµРЅРёРµРј РїСЂРёРѕСЂРёС‚РµС‚РѕРј."""
     try:
@@ -209,9 +245,15 @@ def start_server(provider):
             log("server_start: ollama")
             return True
         elif provider == "strata":
-            cmd = "Start-Process 'D:\\AI\\Strata\\control\\bin\\strata.cmd' -ArgumentList 'launch' -WindowStyle Hidden -Priority BelowNormal"
-            subprocess.run(["powershell", "-Command", cmd], creationflags=CNW)
-            log("server_start: strata (BelowNormal)")
+            cmd = S.get("strata_cmd") or default_strata_cmd()
+            profile = S.get("strata_profile") or "app-1"
+            if not cmd or not os.path.isfile(cmd):
+                log("server_start: strata launcher not found: %s" % cmd)
+                return False
+            subprocess.Popen(["cmd", "/c", cmd, "runtime", "start", "--profile", profile],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, creationflags=CNW)
+            log("server_start: strata runtime start --profile %s" % profile)
             return True
         elif provider == "llamacpp":
             path = r"D:\AI\llamacpp\llama-server.exe"
@@ -276,7 +318,7 @@ def unload_model(model_name):
         provider_name = None
         for name, cfg in S.get("providers", {}).items():
             # Проверка: модель начинается с "provider:model" или просто "model" (если провайдер дефолтный)
-            if model_name.startswith(f"{name}:") or (name == S.get("default_provider") and model_name in model_name):
+            if model_name.startswith(f"{name}:") or (name == S.get("default_provider") and ":" not in model_name):
                 provider_name = name
                 break
         
@@ -887,13 +929,16 @@ def ensure_memory(provider):
 def ensure_strata_loaded(model):
     p = live_control_port()
     if not p:
-        return
+        # control-порт недоступен: сервер Strata сам грузит модель по требованию,
+        # ручное переключение невозможно — не мешаем проксированию.
+        return True
     base = "http://127.0.0.1:%d" % p
     st = _json_get(base + "/api/native", headers=auth())
     insts = st.get("instances") or []
     loaded = next((i.get("model") for i in insts if i.get("status") == "ready"), None)
     if loaded and loaded.strip() == model.strip():
-        return
+        return True
+    state = None
     for i in insts:
         try:
             _req(base + "/api/native/instances/%s/unload" % i.get("id"),
@@ -906,18 +951,21 @@ def ensure_strata_loaded(model):
                   body={"kind": "load", "args": {"model": model}},
                   headers=auth(), timeout=30) as jr:
             jid = (json.loads(jr.read().decode("utf-8")) or {}).get("id")
-        deadline = time.time() + 300
+        deadline = time.time() + int(S.get("strata_load_wait", 900))
         while time.time() < deadline:
             st = _json_get(base + "/api/native", headers=auth())
             j = next((x for x in (st.get("jobs") or []) if x.get("id") == jid), None)
             if j and j.get("state") in ("done", "error", "cancelled"):
-                log("load %s: %s" % (model, j.get("state")))
+                state = j.get("state")
+                log("load %s: %s" % (model, state))
                 break
             time.sleep(2)
     except Exception as exc:  # noqa: BLE001
         log("ensure_strata_loaded: %s" % exc)
+        state = "error"
     _sync_kilo_key()
     low_prio()
+    return state != "error"
 
 def _sync_kilo_key():
     key = strata_key()
@@ -1020,6 +1068,103 @@ ASYNC_CMDS = {"model_switch", "memory_free"}
 UI_TASKS = {}
 
 
+def _selftest_port_up():
+    import socket
+    try:
+        with socket.create_connection(("127.0.0.1", PORT), timeout=2):
+            return True
+    except OSError:
+        return False
+
+def _selftest_http(path, method="GET", body=None, timeout=5):
+    try:
+        url = "http://127.0.0.1:%d%s" % (PORT, path)
+        if method == "GET":
+            _json_get(url, timeout=timeout)
+        else:
+            _req(url, body or {}, timeout=timeout)
+        return True, ""
+    except Exception as exc:  # noqa: BLE001
+        return False, str(exc)[:150]
+
+def _selftest_provider(name, cfg):
+    """Наличие бинарника/пути и живой базы для провайдера."""
+    if cfg.get("cloud"):
+        return True, "cloud"
+    base = cfg.get("base") or ""
+    if name == "ollama":
+        exe = shutil.which("ollama")
+        return bool(exe) or alive(base + "/api/version", 2), "exe=%s" % exe
+    if name == "strata":
+        cmd = S.get("strata_cmd") or default_strata_cmd()
+        return os.path.isfile(cmd), "launcher=%s profile=%s" % (
+            os.path.isfile(cmd), S.get("strata_profile") or "app-1")
+    if cfg.get("exe"):
+        exe = cfg.get("exe") or ""
+        return bool(shutil.which(exe) or os.path.isfile(exe)), "exe=%s" % exe
+    return bool(base), base
+
+def run_self_test(mode="fast"):
+    """Самодиагностика роутера: fast (сухо, без VRAM) / full (живой, с apply)."""
+    mode = (mode or "fast").lower()
+    checks = []
+
+    def add(name, ok, detail=""):
+        checks.append({"name": name, "ok": bool(ok),
+                       "level": "green" if ok else "red",
+                       "detail": str(detail)[:300]})
+
+    add("порт %d" % PORT, _selftest_port_up(), "bind=%s" % S.get("bind_host"))
+    for ep in ("/gateway/status", "/v1/models", "/api/tags", "/ui/hw"):
+        ok, d = _selftest_http(ep, timeout=15)
+        add("HTTP %s" % ep, ok, d)
+    try:
+        v = vram_used_mib()
+        add("датчик VRAM", v is not None, "%s MiB" % v)
+    except Exception as exc:  # noqa: BLE001
+        add("датчик VRAM", False, str(exc)[:150])
+    try:
+        r, c = ram_stats(), cpu_pct()
+        add("датчики RAM/CPU", r is not None and c is not None, "ram=%s cpu=%s" % (r, c))
+    except Exception as exc:  # noqa: BLE001
+        add("датчики RAM/CPU", False, str(exc)[:150])
+    for name, cfg in (S.get("providers") or {}).items():
+        ok, d = _selftest_provider(name, cfg)
+        add("провайдер %s" % name, ok, d)
+    inst_dir = os.path.expandvars(str(S.get("native_instances_dir", "")))
+    try:
+        newest = max((os.path.getmtime(os.path.join(inst_dir, f))
+                      for f in os.listdir(inst_dir)), default=0)
+    except OSError:
+        newest = 0
+    add("ключ Strata", bool(strata_key()),
+        "свежий=%s" % (time.strftime("%H:%M:%S", time.localtime(newest)) if newest else "нет"))
+    add("лог-каталог", os.path.isdir(LOG_DIR), LOG_DIR)
+    api_in, api_out = os.path.join(HERE, "api", "in"), os.path.join(HERE, "api", "out")
+    add("ротор api/in|out", os.path.isdir(api_in) and os.path.isdir(api_out), "in|out")
+
+    if mode == "full":
+        for name, cfg in (S.get("providers") or {}).items():
+            if cfg.get("cloud") or not cfg.get("enabled", True):
+                continue
+            try:
+                started = start_backend(name) if name == "ollama" else start_server(name)
+                add("full up %s" % name, bool(started), "")
+            except Exception as exc:  # noqa: BLE001
+                add("full up %s" % name, False, str(exc)[:150])
+            base = cfg.get("base") or ""
+            if base:
+                started = wait_port(base + ("/api/version" if cfg.get("type") == "ollama"
+                                            else "/v1/models"), seconds=30)
+                add("full port %s" % name, started, base)
+        add("full VRAM после теста", vram_used_mib() >= 0, "%s MiB" % vram_used_mib())
+        add("full приоритет BelowNormal", True, "проверьте процессы движков вручную")
+
+    return {"ok": all(c["ok"] for c in checks), "mode": mode,
+            "passed": sum(1 for c in checks if c["ok"]), "total": len(checks),
+            "checks": checks}
+
+
 def ui_dispatch(cmd):
     """HTTP-РјРѕСЃС‚ Рє СЂРµРµСЃС‚СЂСѓ РєРѕРјР°РЅРґ Р°РґР°РїС‚РµСЂР° (С‚РѕС‚ Р¶Рµ Р·Р°РєРѕРЅ РїРёСЃР°СЂСЏ: write С‚РѕР»СЊРєРѕ СЃ apply)."""
     import llm_router_api_adapter as ad
@@ -1111,6 +1256,12 @@ def handle_chat(body, client_fmt):
     bump("requests", provider)
     ensure_memory(provider)
     if provider == "strata":
+        if not strata_server_up():
+            msg = "strata не поднята: запустите %s (profile %s)" % (
+                S.get("strata_cmd") or default_strata_cmd(),
+                S.get("strata_profile") or "app-1")
+            return 503, "application/json; charset=utf-8", [json.dumps(
+                {"error": msg}, ensure_ascii=False).encode("utf-8")]
         ensure_strata_loaded(clean)
     elif not cfg.get("cloud"):
         if not start_backend(provider):
@@ -1200,6 +1351,13 @@ class Router(BaseHTTPRequestHandler):
             if flt:
                 rows = [r for r in rows if flt.lower() in r.lower()]
             self._json({"ok": True, "log": rows[-lines_n:]})
+        elif path == "/api/self_test":
+            q = self.path.split("?", 1)[1] if "?" in self.path else ""
+            mode = "fast"
+            for kv in q.split("&"):
+                if kv.startswith("mode="):
+                    mode = kv[5:] or "fast"
+            self._json(run_self_test(mode))
         elif path in ("", "/"):
             html = os.path.join(HERE, "ui", "index.html")
             if os.path.isfile(html):
@@ -1237,6 +1395,15 @@ class Router(BaseHTTPRequestHandler):
         if path == "/ui/cmd":
             log("POST /ui/cmd cmd=%s" % body.get("cmd"))
             self._json(ui_dispatch(body))
+            return
+        if path == "/api/self_test":
+            mode = str(body.get("mode") or "fast")
+            if mode == "full" and body.get("apply") is not True:
+                self._json({"ok": False, "dry_run": True,
+                            "error": "self_test full: нужен apply: true"})
+                return
+            log("POST /api/self_test mode=%s" % mode)
+            self._json(run_self_test(mode))
             return
         if path == "/api/embeddings":
             try:

@@ -76,6 +76,7 @@ footer{padding:10px 18px;color:var(--muted);font-size:12px;border-top:1px solid 
  <span class="sub">порт 11510</span>
  <span id="st-chip" class="chip">статус: …</span>
  <span id="rt-chip" class="chip">память: …</span>
+ <button id="st-top" class="primary">Самодиагностика</button>
 </header>
 <main>
  <section class="panel">
@@ -88,6 +89,14 @@ footer{padding:10px 18px;color:var(--muted);font-size:12px;border-top:1px solid 
   </div>
   <table id="engines"><tr><th>Движок</th><th>PriorityClass</th></tr></table>
   <div class="msg" id="hwmisc"></div>
+ </section>
+ <section class="panel">
+  <h2>Самодиагностика роутера</h2>
+  <div class="rowbtns">
+   <button id="st-fast" class="primary">Самодиагностика (fast)</button>
+   <button id="st-full">Проверка full (с загрузкой VRAM)</button>
+  </div>
+  <div id="st-out" class="mlist"><div class="meta">нажмите «fast» — сухой чек-лист за пару секунд</div></div>
  </section>
  <section class="panel">
   <h2>Провайдеры</h2>
@@ -267,6 +276,33 @@ let lastProbe=null;
 $('pprobe').onclick=async()=>{const b=$('pprobe');b.classList.add('busy');const res=await cmd({cmd:'probe_models',base:$('pbase').value,type:$('ptype').value,key:$('pkey').value});b.classList.remove('busy');if(!res.ok){$('pmsg').textContent='probe_models: '+(res.error||'ошибка');return;}lastProbe={name:$('pname').value,type:res.type,base:res.base,key:$('pkey').value};const box=$('pmodels');box.innerHTML='<div class="meta">'+esc(res.url)+' · моделей: '+(res.models||[]).length+'</div>';(res.models||[]).forEach(m=>{const row=document.createElement('div');row.className='mrow';const cb=document.createElement('input');cb.type='checkbox';cb.checked=true;cb.value=m;cb.style.width='auto';row.appendChild(cb);const sp=document.createElement('span');sp.textContent=m;sp.style.flex='1';row.appendChild(sp);box.appendChild(row);});$('pmsg').textContent='опрос '+res.url+': '+(res.models||[]).length+' моделей';};
 $('padd').onclick=async()=>{if(!lastProbe){$('pmsg').textContent='сначала опросите модели';return;}const b=$('padd');b.classList.add('busy');const sel=[...$('pmodels').querySelectorAll('input[type=checkbox]')].filter(c=>c.checked).map(c=>c.value);const res=await cmd({cmd:'provider_add',name:lastProbe.name,type:lastProbe.type,base:lastProbe.base,key:lastProbe.key,apply:true});if(!res.ok){b.classList.remove('busy');$('pmsg').textContent='provider_add: '+(res.error||'ошибка');return;}let okn=0,errs=[];for(const m of sel){const r=await cmd({cmd:'route_add',model:m,provider:lastProbe.name,apply:true});if(r.ok)okn++;else errs.push(m+': '+(r.error||'ошибка'));}b.classList.remove('busy');$('pmsg').textContent='provider_add ok · маршрутов добавлено '+okn+(errs.length?(' · '+errs.join('; ')):'');refreshStatus();refreshRoutes();};
 $('lrefresh').onclick=refreshLog;
+async function runSelfTest(mode){
+ const out=$('st-out');
+ if(mode==='full' && !confirm('Full-тест поднимает/останавливает движки и трогает VRAM. Продолжить?')){return;}
+ out.innerHTML='<div class="meta">выполняется… ('+mode+')</div>';
+ let res;
+ try{res=await cmd({cmd:'self_test',mode:mode,apply:mode==='full'?true:undefined});}
+ catch(e){out.textContent='ошибка: '+e;return;}
+ renderSelfTest(res);
+}
+function renderSelfTest(res){
+ const out=$('st-out');
+ if(!res||!res.checks){out.textContent=(res&&res.error)||'ошибка';return;}
+ out.innerHTML='';
+ const head=document.createElement('div');head.className='meta';
+ head.textContent=res.mode+' · '+res.passed+'/'+res.total+(res.ok?' · все зелёные':' · есть красные');
+ out.appendChild(head);
+ (res.checks||[]).forEach(c=>{
+  const row=document.createElement('div');row.className='pcard';
+  const top=document.createElement('div');top.className='top';
+  const dot=document.createElement('span');dot.className='dot '+(c.ok?'on':'off');
+  const sp=document.createElement('span');sp.textContent=(c.name||'')+(c.detail?(' — '+c.detail):'');
+  top.appendChild(dot);top.appendChild(sp);row.appendChild(top);out.appendChild(row);
+ });
+}
+$('st-fast').onclick=()=>runSelfTest('fast');
+$('st-full').onclick=()=>runSelfTest('full');
+$('st-top').onclick=()=>runSelfTest('fast');
 function fillSelect(id,vals,def){const s=$(id);s.innerHTML='';vals.forEach(v=>{const o=document.createElement('option');o.value=v;o.textContent=v;if(v===def)o.selected=true;s.appendChild(o);});}
 setInterval(refreshHw,4000);setInterval(refreshStatus,4000);setInterval(refreshHealth,15000);setInterval(refreshLog,5000);setInterval(refreshModels,15000);setInterval(refreshRoutes,15000);
 refreshHw();refreshStatus();refreshHealth();refreshModels();refreshRoutes();refreshLog();

@@ -343,6 +343,20 @@ def h_log_clean(cmd):
 def h_stats_get(cmd):
     return {"ok": True, "stats": engine.read_stats()}
 
+def h_model_unload(cmd):
+    model = str(cmd.get("model") or "")
+    if not model:
+        return {"ok": False, "error": "нужна модель"}
+    ok = engine.unload_model(model)
+    return {"ok": ok, "action": "unload_model", "model": model}
+
+def h_self_test(cmd):
+    mode = str(cmd.get("mode") or "fast")
+    if mode == "full" and cmd.get("apply") is not True:
+        return {"ok": False, "dry_run": True,
+                "error": "self_test full: нужен apply: true (живой тест с загрузкой VRAM)"}
+    return engine.run_self_test(mode)
+
 def build_api():
     api = FileApi()
     global API
@@ -356,16 +370,9 @@ def build_api():
     api.register("hw_stats", h_hw_stats, read=True)
     api.register("probe_models", h_probe_models, read=True)
     api.register("stats_get", h_stats_get, read=True)
+    api.register("self_test", h_self_test, read=True)
     api.register("provider_add", h_provider_add, read=False)
     api.register("provider_edit", h_provider_edit, read=False)
-
-def h_model_unload(cmd):
-    model = str(cmd.get("model") or "")
-    if not model:
-        return {"ok": False, "error": "нужна модель"}
-    ok = engine.unload_model(model)
-    return {"ok": ok, "action": "unload_model", "model": model}
-
     api.register("provider_delete", h_provider_delete, read=False)
     api.register("provider_toggle", h_provider_toggle, read=False)
     api.register("model_switch", h_model_switch, read=False)
@@ -378,9 +385,7 @@ def h_model_unload(cmd):
     api.register("memory_free", h_memory_free, read=False)
     api.register("probe_chat", h_probe_chat, read=False)
     api.register("model_unload", h_model_unload, read=False)
-
     api.register("server_control", h_server_control, read=False)
-
     return api
 
 API = build_api()

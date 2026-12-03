@@ -12,6 +12,10 @@
   "kilo_jsonc": "%USERPROFILE%\\.config\\kilo\\kilo.jsonc",
   "low_prio_script": "C:\\PATH\\TO\\strata_low_prio.ps1",
   "auto_start_ollama": true,
+  "strata_cmd": "%LOCALAPPDATA%\\Programs\\Strata\\control\\bin\\strata.cmd",
+  "strata_profile": "app-1",
+  "strata_boot_wait": 600,
+  "strata_load_wait": 900,
   "providers": {
     "ollama": {"type": "ollama", "base": "http://127.0.0.1:11434", "auto_start": true, "cloud": false},
     "strata": {"type": "openai", "base": "http://127.0.0.1:18500", "key": "ВСТАВЬ_КЛЮЧ_ИЛИ_Используй_native", "key_source": "native", "cloud": false},

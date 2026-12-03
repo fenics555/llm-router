@@ -47,10 +47,13 @@ table{width:100%;border-collapse:collapse;font-size:12.5px}
 td,th{padding:5px 7px;border-bottom:1px solid var(--line);text-align:left}
 th{color:var(--muted);font-weight:500}
 .pcard{background:var(--bg2);border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin-bottom:8px;display:flex;justify-content:space-between;align-items:center;gap:8px}
-.pcard .dot{width:9px;height:9px;border-radius:50%;background:var(--err);flex:none}
+.pcard .dot{width:9px;height:9px;border-radius:50%;flex:none}
 .pcard .dot.on{background:var(--ok)}
+.pcard .dot.off{background:var(--err)}
 .pcard .meta{font-size:12px;color:var(--muted);min-width:0;overflow-wrap:break-word}
 .pcard .top{display:flex;align-items:center;gap:8px}
+.pcard .btn-control{font-size:11px;padding:3px 6px}
+.badge-in-mem{background:var(--ok);color:#000;font-size:10px;padding:1px 4px;border-radius:4px;margin-left:4px;font-weight:bold}
 .mlist{max-height:240px;overflow:auto}
 .mrow{display:flex;justify-content:space-between;align-items:center;padding:6px 8px;border-bottom:1px solid var(--line);font-family:var(--mono);font-size:12.5px}
 .form{display:grid;grid-template-columns:1fr 1fr auto;gap:8px;align-items:center;margin-bottom:10px}
@@ -174,32 +177,75 @@ async function refreshHw(){
  $('hwmisc').textContent='control-порт Strata: '+(h.control_port||'нет живого');
  const rt=$('rt-chip');rt.textContent='память: '+(used===null||used<0?'?':used+' MiB VRAM');rt.className='chip '+((used===null||used<0)?'':(used<2000?'ok':'err'));
 }
-async function refreshStatus(){
- const s=await getJ('/gateway/status');
- const c=$('st-chip');c.textContent='статус: '+(s.program||'?')+' def='+(s.default||'?');
- c.className='chip ok';
- const box=$('providers');box.innerHTML='';
- (s.providers||[]).forEach(p=>{
-  const d=document.createElement('div');d.className='pcard';
-  const ht=health[p.name]||{};
-   d.innerHTML='<div class="top"><span class="dot '+(p.available?'on':'')+'"></span><b>'+esc(p.name)+'</b></div><div class="meta">'+esc(p.type||'')+' · '+esc(p.base||'cloud')+'</div><div class="meta">'+(ht.latency_ms!==undefined?('латентность '+ht.latency_ms+' мс · ключ '+(ht.key_ok?'ok':'нет')):'—')+'</div>';
-  box.appendChild(d);
- });
- provNames=(s.providers||[]).map(p=>p.name);
- fillSelect('rprov',provNames,s.default);fillSelect('cprov',provNames,s.default);
+async function refreshStatus() {
+  const s = await getJ('/gateway/status');
+  const c = $('st-chip'); c.textContent = 'статус: ' + (s.program || '?') + ' def=' + (s.default || '?');
+  c.className = 'chip ok';
+  const box = $('providers'); box.innerHTML = '';
+  (s.providers || []).forEach(p => {
+    const d = document.createElement('div'); d.className = 'pcard';
+    const ht = health[p.name] || {};
+    const running = p.running;
+    const colorClass = running ? 'on' : 'off';
+    const btnText = running ? 'Остановить' : 'Запустить';
+    const btnAction = running ? 'server_stop' : 'server_start';
+    
+    d.innerHTML = `
+      <div class="top">
+        <span class="dot ${colorClass}"></span>
+        <b style="flex:1">${esc(p.name)}</b>
+        <button class="btn-control" data-provider="${p.name}" data-action="${btnAction}">${btnText}</button>
+      </div>
+      <div class="meta">${esc(p.type || '')} · ${esc(p.base || 'cloud')}</div>
+      <div class="meta">${ht.latency_ms !== undefined ? ('латентность ' + ht.latency_ms + ' мс · ключ ' + (ht.key_ok ? 'ok' : 'нет')) : '—'}</div>
+    `;
+    box.appendChild(d);
+  });
+  box.querySelectorAll('.btn-control').forEach(btn => {
+    btn.onclick = async (e) => {
+      const target = e.target;
+      const provider = target.dataset.provider;
+      const action = target.dataset.action;
+      target.classList.add('busy');
+      await cmdWait({cmd: 'server_control', provider, action, apply: true}, $('memmsg'), target, (res) => res.ok ? (action + ' OK') : (res.error || 'ошибка'));
+    };
+  });
+  provNames = (s.providers || []).map(p => p.name);
+  fillSelect('rprov', provNames, s.default); fillSelect('cprov', provNames, s.default);
 }
 async function refreshHealth(){health=(await cmd({cmd:'health_check'})).health||{};}
-async function refreshModels(){
- const r=await cmd({cmd:'models_list'});const box=$('models');box.innerHTML='';
- (r.models||[]).forEach(m=>{
-  const row=document.createElement('div');row.className='mrow';
-  row.innerHTML='<span>'+esc(m.name||m)+' <span class="meta">'+esc(m.provider||'')+'</span></span>';
-  const b=document.createElement('button');b.textContent='Активировать';
-  b.onclick=async()=>{b.classList.add('busy');await cmdWait({cmd:'model_switch',provider:m.provider||String(m.name||'').split(':')[0],model:m.name||m,apply:true},$('memmsg'),b,fmtSwitch);};
-  row.appendChild(b);box.appendChild(row);
- });
-}
-async function refreshRoutes(){
+async function refreshModels() {
+  const r = await cmd({cmd: 'models_list'});
+  const s = await getJ('/gateway/status');
+  const loaded = s.loaded_models || [];
+  const box = $('models'); box.innerHTML = '';
+  (r.models || []).forEach(m => {
+    const row = document.createElement('div'); row.className = 'mrow';
+    const isLoaded = loaded.includes(m.name || m);
+    
+    const span = document.createElement('span');
+    span.innerHTML = esc(m.name || m) + ' <span class="meta">' + esc(m.provider || '') + '</span>' + (isLoaded ? '<span class="badge-in-mem">В памяти</span>' : '');
+    row.appendChild(span);
+    
+    const b = document.createElement('button');
+    if (isLoaded) {
+      b.textContent = 'Выгрузить';
+      b.onclick = async () => {
+        b.classList.add('busy');
+        const provider = m.provider || String(m.name || '').split(':')[0];
+        await cmdWait({cmd: 'model_unload', model: m.name || m, provider, apply: true}, $('memmsg'), b, (res) => res.ok ? 'Выгружено' : (res.error || 'ошибка'));
+      };
+    } else {
+      b.textContent = 'Загрузить';
+      b.onclick = async () => {
+        b.classList.add('busy');
+        await cmdWait({cmd: 'model_switch', provider: m.provider || String(m.name || '').split(':')[0], model: m.name || m, apply: true}, $('memmsg'), b, fmtSwitch);
+      };
+    }
+    row.appendChild(b);
+    box.appendChild(row);
+  });
+}async function refreshRoutes(){
  const r=await cmd({cmd:'settings_get'});const t=$('routes');t.innerHTML='<tr><th>Модель</th><th>Провайдер</th></tr>';
  const rout=(r.settings&&r.settings.model_routing)||{};
  Object.keys(rout).forEach(m=>{const tr=t.insertRow(-1);tr.insertCell(0).textContent=m;tr.insertCell(1).textContent=rout[m];});

@@ -306,6 +306,18 @@ def h_probe_chat(cmd):
     return {"ok": True, "provider": provider, "model": model, "toks": tok,
             "seconds": round(secs, 3), "tok_per_s": round(tok / secs, 1)}
 
+
+def h_server_control(cmd):
+    provider = str(cmd.get("provider") or "")
+    action = str(cmd.get("action") or "")
+    if action == "server_start":
+        ok = engine.start_server(provider)
+        return {"ok": ok, "action": "server_start", "provider": provider}
+    elif action == "server_stop":
+        ok = engine.stop_server(provider)
+        return {"ok": ok, "action": "server_stop", "provider": provider}
+    return {"ok": False, "error": "неизвестное действие: %s" % action}
+
 def h_log_list(cmd):
     try:
         files = [{"file": f, "bytes": os.path.getsize(os.path.join(engine.LOG_DIR, f))}
@@ -346,6 +358,14 @@ def build_api():
     api.register("stats_get", h_stats_get, read=True)
     api.register("provider_add", h_provider_add, read=False)
     api.register("provider_edit", h_provider_edit, read=False)
+
+def h_model_unload(cmd):
+    model = str(cmd.get("model") or "")
+    if not model:
+        return {"ok": False, "error": "нужна модель"}
+    ok = engine.unload_model(model)
+    return {"ok": ok, "action": "unload_model", "model": model}
+
     api.register("provider_delete", h_provider_delete, read=False)
     api.register("provider_toggle", h_provider_toggle, read=False)
     api.register("model_switch", h_model_switch, read=False)
@@ -357,7 +377,10 @@ def build_api():
     api.register("config_restore", h_config_restore, read=False)
     api.register("memory_free", h_memory_free, read=False)
     api.register("probe_chat", h_probe_chat, read=False)
-    api.register("log_clean", h_log_clean, read=False)
+    api.register("model_unload", h_model_unload, read=False)
+
+    api.register("server_control", h_server_control, read=False)
+
     return api
 
 API = build_api()

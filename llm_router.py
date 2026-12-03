@@ -1,20 +1,20 @@
-# -*- coding: utf-8 -*-
-r"""llm_router.py — ЕДИНЫЙ автономный AI-роутер дома (класс Г, программа №20).
+﻿# -*- coding: utf-8 -*-
+r"""llm_router.py вЂ” Р•Р”РРќР«Р™ Р°РІС‚РѕРЅРѕРјРЅС‹Р№ AI-СЂРѕСѓС‚РµСЂ РґРѕРјР° (РєР»Р°СЃСЃ Р“, РїСЂРѕРіСЂР°РјРјР° в„–20).
 
-Наследник stand_gateway.py (логика перенесена, оригинал — в _pre\). Вход один:
-HTTP-порт из settings (11510): OpenAI-совместимый /v1/models, /v1/chat/completions;
-Ollama-совместимый /api/tags, /api/chat, /api/generate, /api/version, /api/ps;
-управление: /gateway/status. Файловый API — llm_router_api.py + адаптер.
+РќР°СЃР»РµРґРЅРёРє stand_gateway.py (Р»РѕРіРёРєР° РїРµСЂРµРЅРµСЃРµРЅР°, РѕСЂРёРіРёРЅР°Р» вЂ” РІ _pre\). Р’С…РѕРґ РѕРґРёРЅ:
+HTTP-РїРѕСЂС‚ РёР· settings (11510): OpenAI-СЃРѕРІРјРµСЃС‚РёРјС‹Р№ /v1/models, /v1/chat/completions;
+Ollama-СЃРѕРІРјРµСЃС‚РёРјС‹Р№ /api/tags, /api/chat, /api/generate, /api/version, /api/ps;
+СѓРїСЂР°РІР»РµРЅРёРµ: /gateway/status. Р¤Р°Р№Р»РѕРІС‹Р№ API вЂ” llm_router_api.py + Р°РґР°РїС‚РµСЂ.
 
-МЕНЕДЖЕР ПАМЯТИ (Mutual Exclusion, одна тяжёлая модель на дом):
- - запрос к Strata -> выгрузить активную модель Ollama (keep_alive=0, сверка /api/ps),
-   затем загрузить Strata (живой control-порт из [47831, 8791], ждать VRAM), BelowNormal;
- - запрос к Ollama/llama.cpp -> погасить Strata (control-порт, engine/stop или native
-   unload), ждать освобождения VRAM, потом работать с Ollama/llama-server.
-Новый провайдер = одна строка в settings (type: ollama|openai, cloud, auto_start).
+РњР•РќР•Р”Р–Р•Р  РџРђРњРЇРўР (Mutual Exclusion, РѕРґРЅР° С‚СЏР¶С‘Р»Р°СЏ РјРѕРґРµР»СЊ РЅР° РґРѕРј):
+ - Р·Р°РїСЂРѕСЃ Рє Strata -> РІС‹РіСЂСѓР·РёС‚СЊ Р°РєС‚РёРІРЅСѓСЋ РјРѕРґРµР»СЊ Ollama (keep_alive=0, СЃРІРµСЂРєР° /api/ps),
+   Р·Р°С‚РµРј Р·Р°РіСЂСѓР·РёС‚СЊ Strata (Р¶РёРІРѕР№ control-РїРѕСЂС‚ РёР· [47831, 8791], Р¶РґР°С‚СЊ VRAM), BelowNormal;
+ - Р·Р°РїСЂРѕСЃ Рє Ollama/llama.cpp -> РїРѕРіР°СЃРёС‚СЊ Strata (control-РїРѕСЂС‚, engine/stop РёР»Рё native
+   unload), Р¶РґР°С‚СЊ РѕСЃРІРѕР±РѕР¶РґРµРЅРёСЏ VRAM, РїРѕС‚РѕРј СЂР°Р±РѕС‚Р°С‚СЊ СЃ Ollama/llama-server.
+РќРѕРІС‹Р№ РїСЂРѕРІР°Р№РґРµСЂ = РѕРґРЅР° СЃС‚СЂРѕРєР° РІ settings (type: ollama|openai, cloud, auto_start).
 
-СТОП: файл ROUTER_STOP рядом с программой или api-команда model_switch(apply) без — нет.
-Запуск: python -X utf8 llm_router.py
+РЎРўРћРџ: С„Р°Р№Р» ROUTER_STOP СЂСЏРґРѕРј СЃ РїСЂРѕРіСЂР°РјРјРѕР№ РёР»Рё api-РєРѕРјР°РЅРґР° model_switch(apply) Р±РµР· вЂ” РЅРµС‚.
+Р—Р°РїСѓСЃРє: python -X utf8 llm_router.py
 """
 import datetime
 import json
@@ -135,7 +135,7 @@ def alive(url, timeout=1):
         return False
 
 def strata_key():
-    """Вечный ключ Strata: из native-instance JSON (fix из плана), env — override."""
+    """Р’РµС‡РЅС‹Р№ РєР»СЋС‡ Strata: РёР· native-instance JSON (fix РёР· РїР»Р°РЅР°), env вЂ” override."""
     d = os.path.expandvars(str(S.get("native_instances_dir", "")))
     try:
         files = sorted(os.listdir(d), key=lambda f: os.path.getmtime(os.path.join(d, f)))
@@ -152,7 +152,7 @@ def auth():
     return {"Authorization": "Bearer %s" % strata_key()}
 
 def live_control_port():
-    """Живой control-порт Strata из списка [47831, 8791] по порядку."""
+    """Р–РёРІРѕР№ control-РїРѕСЂС‚ Strata РёР· СЃРїРёСЃРєР° [47831, 8791] РїРѕ РїРѕСЂСЏРґРєСѓ."""
     for p in S.get("control_ports", [47831, 8791]):
         if alive("http://127.0.0.1:%d/api/native" % p, timeout=2):
             return p
@@ -188,7 +188,7 @@ def ollama_active_model():
     return None
 
 def evict_ollama():
-    """Выгрузить активную модель Ollama: keep_alive=0 (закон: Ollama живёт только по keep_alive)."""
+    """Р’С‹РіСЂСѓР·РёС‚СЊ Р°РєС‚РёРІРЅСѓСЋ РјРѕРґРµР»СЊ Ollama: keep_alive=0 (Р·Р°РєРѕРЅ: Ollama Р¶РёРІС‘С‚ С‚РѕР»СЊРєРѕ РїРѕ keep_alive)."""
     active = ollama_active_model()
     if not active:
         return None
@@ -201,8 +201,117 @@ def evict_ollama():
         log("evict_ollama: %s" % exc)
         return None
 
+def start_server(provider):
+    """РўРёС…РёР№ Р·Р°РїСѓСЃРє СЃРµСЂРІРµСЂР° СЃ СѓРїСЂР°РІР»РµРЅРёРµРј РїСЂРёРѕСЂРёС‚РµС‚РѕРј."""
+    try:
+        if provider == "ollama":
+            subprocess.Popen(["ollama", "serve"], creationflags=CNW)
+            log("server_start: ollama")
+            return True
+        elif provider == "strata":
+            cmd = "Start-Process 'D:\\AI\\Strata\\control\\bin\\strata.cmd' -ArgumentList 'launch' -WindowStyle Hidden -Priority BelowNormal"
+            subprocess.run(["powershell", "-Command", cmd], creationflags=CNW)
+            log("server_start: strata (BelowNormal)")
+            return True
+        elif provider == "llamacpp":
+            path = r"D:\AI\llamacpp\llama-server.exe"
+            if os.path.exists(path):
+                subprocess.Popen([path, "--port", "8080"], creationflags=CNW)
+                log("server_start: llama.cpp")
+                return True
+        return False
+    except Exception as e:
+        log(f"server_start error ({provider}): {e}")
+        return False
+
+def stop_server(provider):
+    """РћСЃС‚Р°РЅРѕРІРєР° РїСЂРѕС†РµСЃСЃР° СЃРµСЂРІРµСЂР°."""
+    try:
+        if provider == "ollama":
+            subprocess.run(["taskkill", "/F", "/IM", "ollama.exe"], creationflags=CNW)
+            log("server_stop: ollama")
+            return True
+        elif provider == "strata":
+            port = live_control_port()
+            if port:
+                _req(f"http://127.0.0.1:{port}/api/engine/stop", method="POST")
+                log(f"server_stop: strata via port {port}")
+                return True
+            else:
+                subprocess.run(["taskkill", "/F", "/IM", "strata.exe"], creationflags=CNW)
+                log("server_stop: strata (taskkill)")
+                return True
+        elif provider == "llamacpp":
+            subprocess.run(["taskkill", "/F", "/IM", "llama-server.exe"], creationflags=CNW)
+            log("server_stop: llama.cpp")
+            return True
+        return False
+    except Exception as e:
+        log(f"server_stop error ({provider}): {e}")
+        return False
+
+def get_loaded_models():
+    """Р’РѕР·РІСЂР°С‰Р°РµС‚ СЃРїРёСЃРѕРє РёРјРµРЅ РјРѕРґРµР»РµР№, Р·Р°РіСЂСѓР¶РµРЅРЅС‹С… РІ РїР°РјСЏС‚СЊ."""
+    loaded = []
+    try:
+        data = _json_get(S["ollama_base"] + "/api/ps", timeout=2)
+        for m in data.get("models") or []:
+            loaded.append(m.get("name") or m.get("model"))
+    except: pass
+    try:
+        data = _json_get("http://127.0.0.1:18500/v1/models", timeout=2)
+        for m in data.get("data") or []:
+            loaded.append(m.get("id"))
+    except: pass
+    return [str(m) for m in loaded if m]
+
+def _get_engine_name(provider):
+    return {"ollama": "ollama", "strata": "strata", "llamacpp": "llama-server"}.get(provider, "")
+
+
+def unload_model(model_name):
+    """Выгрузить конкретную модель из памяти."""
+    try:
+        # 1. Находим провайдера для этой модели
+        provider_name = None
+        for name, cfg in S.get("providers", {}).items():
+            # Проверка: модель начинается с "provider:model" или просто "model" (если провайдер дефолтный)
+            if model_name.startswith(f"{name}:") or (name == S.get("default_provider") and model_name in model_name):
+                provider_name = name
+                break
+        
+        if not provider_name:
+            return False
+
+        # 2. Выполняем выгрузку
+        if provider_name == "ollama":
+            # Ollama выгружает текущую активную модель через keep_alive=0
+            return evict_ollama() is not None
+        elif provider_name == "strata":
+            # Используем API Strata для unload конкретной модели
+            port = live_control_port()
+            if not port: return False
+            base = f"http://127.0.0.1:{port}"
+            # Согласно SKILL_strata_index.md §66: POST /api/native/operations {"kind":"unload","model":...}
+            # Или POST /api/native/<id>/unload. Мы попробуем operations.
+            _req(f"{base}/api/native/operations", 
+                 body={"kind": "unload", "model": model_name}, 
+                 headers=auth())
+            log(f"unload_model: {model_name} via Strata API")
+            return True
+        elif provider_name == "llamacpp":
+            # Для llama.cpp просто убиваем процесс, так как он одномодельный
+            subprocess.run(["taskkill", "/F", "/IM", "llama-server.exe"], creationflags=CNW)
+            log(f"unload_model: {model_name} via llama.cpp kill")
+            return True
+        return False
+    except Exception as e:
+        log(f"unload_model error ({model_name}): {e}")
+        return False
+
+
 def ram_stats():
-    """RAM нативно (ctypes), без внешнего powershell."""
+    """RAM РЅР°С‚РёРІРЅРѕ (ctypes), Р±РµР· РІРЅРµС€РЅРµРіРѕ powershell."""
     import ctypes
     class GMS(ctypes.Structure):
         _fields_ = [("dwLength", ctypes.c_uint32), ("dwMemoryLoad", ctypes.c_uint32),
@@ -223,7 +332,7 @@ def ram_stats():
 _FT_BASE = [None]
 
 def cpu_pct():
-    """CPU нативно: delta GetSystemTimes между опросами (1-й опрос — -1)."""
+    """CPU РЅР°С‚РёРІРЅРѕ: delta GetSystemTimes РјРµР¶РґСѓ РѕРїСЂРѕСЃР°РјРё (1-Р№ РѕРїСЂРѕСЃ вЂ” -1)."""
     import ctypes
     class FT(ctypes.Structure):
         _fields_ = [("lo", ctypes.c_uint32), ("hi", ctypes.c_uint32)]
@@ -245,9 +354,9 @@ def cpu_pct():
     return int(round(100.0 * (du + dk) / total)) if total > 0 else -1
 
 def engine_processes():
-    """Движки через tasklist (CNW — окно не мелькает) + PriorityClass нативно.
-    Показываем только движки: strata/rustingstrata/ollama/llama-server;
-    UI (strata-desktop/-vision) и control (pythonw) не показываем."""
+    """Р”РІРёР¶РєРё С‡РµСЂРµР· tasklist (CNW вЂ” РѕРєРЅРѕ РЅРµ РјРµР»СЊРєР°РµС‚) + PriorityClass РЅР°С‚РёРІРЅРѕ.
+    РџРѕРєР°Р·С‹РІР°РµРј С‚РѕР»СЊРєРѕ РґРІРёР¶РєРё: strata/rustingstrata/ollama/llama-server;
+    UI (strata-desktop/-vision) Рё control (pythonw) РЅРµ РїРѕРєР°Р·С‹РІР°РµРј."""
     import csv
     import ctypes
     from ctypes import wintypes
@@ -276,10 +385,10 @@ def engine_processes():
                 pid = int(row[1])
             except ValueError:
                 continue
-            prio = "—"
+            prio = "вЂ”"
             h = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
             if h:
-                prio = PRIO.get(int(kernel32.GetPriorityClass(h)), "—")
+                prio = PRIO.get(int(kernel32.GetPriorityClass(h)), "вЂ”")
                 kernel32.CloseHandle(h)
             out.append({"Id": pid, "ProcessName": name[:-4], "Priority": prio})
     return out
@@ -681,9 +790,9 @@ def hw_stats(cmd=None):
     return cached
 
 def stop_strata():
-    """Гасить движок Strata через живой control-порт: engine/stop или native unload.
-    Если VRAM не вернулся к норме за 6 с (>4 ГБ) — принудительно завершаем висящий
-    процесс движка (не трогая UI/control) и ждём освобождения до 15 с."""
+    """Р“Р°СЃРёС‚СЊ РґРІРёР¶РѕРє Strata С‡РµСЂРµР· Р¶РёРІРѕР№ control-РїРѕСЂС‚: engine/stop РёР»Рё native unload.
+    Р•СЃР»Рё VRAM РЅРµ РІРµСЂРЅСѓР»СЃСЏ Рє РЅРѕСЂРјРµ Р·Р° 6 СЃ (>4 Р“Р‘) вЂ” РїСЂРёРЅСѓРґРёС‚РµР»СЊРЅРѕ Р·Р°РІРµСЂС€Р°РµРј РІРёСЃСЏС‰РёР№
+    РїСЂРѕС†РµСЃСЃ РґРІРёР¶РєР° (РЅРµ С‚СЂРѕРіР°СЏ UI/control) Рё Р¶РґС‘Рј РѕСЃРІРѕР±РѕР¶РґРµРЅРёСЏ РґРѕ 15 СЃ."""
     p = live_control_port()
     if not p:
         return False
@@ -716,7 +825,7 @@ def stop_strata():
             except Exception as exc:  # noqa: BLE001
                 log("stop_strata kill %s: %s" % (pid, exc))
         if killed:
-            log("stop_strata: kill движка: %s" % ",".join(killed))
+            log("stop_strata: kill РґРІРёР¶РєР°: %s" % ",".join(killed))
         return wait_vram(deadline_s=15) >= 0
     return wait_vram()
 
@@ -739,7 +848,7 @@ def wait_port(url, seconds=60):
     return False
 
 def start_backend(provider):
-    """Автоподъём Ollama при простое; llama-server — по настройке auto_start."""
+    """РђРІС‚РѕРїРѕРґСЉС‘Рј Ollama РїСЂРё РїСЂРѕСЃС‚РѕРµ; llama-server вЂ” РїРѕ РЅР°СЃС‚СЂРѕР№РєРµ auto_start."""
     cfg = S["providers"].get(provider) or {}
     if cfg.get("cloud"):
         return True
@@ -763,7 +872,7 @@ def start_backend(provider):
     return wait_port(base + ("/api/version" if cfg.get("type") == "ollama" else "/v1/models"))
 
 def ensure_memory(provider):
-    """Mutual Exclusion: одна тяжёлая модель в памяти (64 ГБ RAM + 16 ГБ VRAM)."""
+    """Mutual Exclusion: РѕРґРЅР° С‚СЏР¶С‘Р»Р°СЏ РјРѕРґРµР»СЊ РІ РїР°РјСЏС‚Рё (64 Р“Р‘ RAM + 16 Р“Р‘ VRAM)."""
     cfg = S.get("providers", {}).get(provider) or {}
     if cfg.get("cloud") or not cfg.get("enabled", True):
         return
@@ -861,23 +970,38 @@ def models_list():
                     models.append({"name": "%s:%s" % (name, m.get("id")),
                                    "provider": name, "model": m.get("id")})
         except Exception as exc:  # noqa: BLE001
-            models.append({"name": "%s:(недоступен)" % name, "provider": name,
+            models.append({"name": "%s:(РЅРµРґРѕСЃС‚СѓРїРµРЅ)" % name, "provider": name,
                            "error": str(exc)[:120]})
     return models
 
+
+
+
+
 def router_status():
-    return {"program": "llm_router", "version": S.get("version"), "port": PORT,
-            "default": S.get("default_provider"),
-            "control_port": live_control_port(),
-            "vram_used_mib": vram_used_mib(),
-            "ollama_active": ollama_active_model(),
-            "providers": [{"name": n, "type": c.get("type"), "base": c.get("base"),
-                           "cloud": bool(c.get("cloud")),
-                           "available": bool(c.get("cloud") or
-                                             alive(c["base"] + ("/api/version"
-                                                if c.get("type") == "ollama"
-                                                else "/v1/models"), 2))}
-                          for n, c in (S.get("providers") or {}).items()]}
+    procs = engine_processes()
+    loaded = get_loaded_models()
+    return {
+        "program": "llm_router", 
+        "version": S.get("version"), 
+        "port": PORT,
+        "default": S.get("default_provider"),
+        "control_port": live_control_port(),
+        "vram_used_mib": vram_used_mib(),
+        "ollama_active": ollama_active_model(),
+        "loaded_models": loaded,
+        "providers": [
+            {
+                "name": n, 
+                "type": c.get("type"), 
+                "base": c.get("base"),
+                "cloud": bool(c.get("cloud")),
+                "available": bool(c.get("cloud") or alive(c["base"] + ("/api/version" if c.get("type") == "ollama" else "/v1/models"), 2)),
+                "running": any(p["ProcessName"] == _get_engine_name(n) for p in procs)
+            }
+            for n, c in (S.get("providers") or {}).items()
+        ]
+    }
 
 def to_openai(body):
     opts = body.get("options") or {}
@@ -897,7 +1021,7 @@ UI_TASKS = {}
 
 
 def ui_dispatch(cmd):
-    """HTTP-мост к реестру команд адаптера (тот же закон писаря: write только с apply)."""
+    """HTTP-РјРѕСЃС‚ Рє СЂРµРµСЃС‚СЂСѓ РєРѕРјР°РЅРґ Р°РґР°РїС‚РµСЂР° (С‚РѕС‚ Р¶Рµ Р·Р°РєРѕРЅ РїРёСЃР°СЂСЏ: write С‚РѕР»СЊРєРѕ СЃ apply)."""
     import llm_router_api_adapter as ad
     api = ad.build_api()
     name = str(cmd.get("cmd") or "")
@@ -910,7 +1034,7 @@ def ui_dispatch(cmd):
         return {"ok": False, "error": "unknown cmd", "known": sorted(api.commands)}
     handler, read = entry
     if not read and cmd.get("apply") is not True:
-        return {"ok": False, "dry_run": True, "error": "write-команда: нужен apply: true"}
+        return {"ok": False, "dry_run": True, "error": "write-РєРѕРјР°РЅРґР°: РЅСѓР¶РµРЅ apply: true"}
     if name in ASYNC_CMDS:
         return _ui_async(name, handler, cmd)
     try:
@@ -921,20 +1045,20 @@ def ui_dispatch(cmd):
 
 
 def _ui_async(name, handler, cmd):
-    """Долгая write-команда: сразу «Выполняется…», работа в потоке, прогресс в живом логе."""
+    """Р”РѕР»РіР°СЏ write-РєРѕРјР°РЅРґР°: СЃСЂР°Р·Сѓ В«Р’С‹РїРѕР»РЅСЏРµС‚СЃСЏвЂ¦В», СЂР°Р±РѕС‚Р° РІ РїРѕС‚РѕРєРµ, РїСЂРѕРіСЂРµСЃСЃ РІ Р¶РёРІРѕРј Р»РѕРіРµ."""
     task = "%s-%s" % (name, datetime.datetime.now().strftime("%H%M%S%f"))
-    UI_TASKS[task] = {"cmd": name, "status": "Выполняется…"}
+    UI_TASKS[task] = {"cmd": name, "status": "Р’С‹РїРѕР»РЅСЏРµС‚СЃСЏвЂ¦"}
     done = threading.Event()
 
     def monitor():
         while not done.wait(3):
             try:
-                log("async %s: выполняется, VRAM %s MiB (task %s)" % (name, vram_used_mib(), task))
+                log("async %s: РІС‹РїРѕР»РЅСЏРµС‚СЃСЏ, VRAM %s MiB (task %s)" % (name, vram_used_mib(), task))
             except Exception:  # noqa: BLE001
-                log("async %s: выполняется… (task %s)" % (name, task))
+                log("async %s: РІС‹РїРѕР»РЅСЏРµС‚СЃСЏвЂ¦ (task %s)" % (name, task))
 
     def worker():
-        log("async %s: Выполняется… (task %s)" % (name, task))
+        log("async %s: Р’С‹РїРѕР»РЅСЏРµС‚СЃСЏвЂ¦ (task %s)" % (name, task))
         t0 = time.time()
         try:
             res = handler(cmd)
@@ -943,12 +1067,12 @@ def _ui_async(name, handler, cmd):
         UI_TASKS[task] = {"cmd": name, "status": "done", "result": res,
                           "seconds": round(time.time() - t0, 1)}
         done.set()
-        log("async %s: завершено за %.1f с (task %s) → %s" % (
+        log("async %s: Р·Р°РІРµСЂС€РµРЅРѕ Р·Р° %.1f СЃ (task %s) в†’ %s" % (
             name, time.time() - t0, task, json.dumps(res, ensure_ascii=False)[:200]))
 
     threading.Thread(target=worker, daemon=True).start()
     threading.Thread(target=monitor, daemon=True).start()
-    return {"ok": True, "async": True, "task": task, "status": "Выполняется…"}
+    return {"ok": True, "async": True, "task": task, "status": "Р’С‹РїРѕР»РЅСЏРµС‚СЃСЏвЂ¦"}
 
 
 def _key(cfg, name):
@@ -980,7 +1104,7 @@ def _sse_to_ndjson(resp, model):
            + "\n").encode("utf-8")
 
 def handle_chat(body, client_fmt):
-    """client_fmt: 'openai' (/v1/chat/completions) или 'ollama' (/api/chat, /api/generate)."""
+    """client_fmt: 'openai' (/v1/chat/completions) РёР»Рё 'ollama' (/api/chat, /api/generate)."""
     provider, clean = route_provider(body.get("model"))
     cfg = S["providers"].get(provider) or {}
     base = cfg.get("base", "")
@@ -991,7 +1115,7 @@ def handle_chat(body, client_fmt):
     elif not cfg.get("cloud"):
         if not start_backend(provider):
             return 503, "application/json; charset=utf-8", [json.dumps(
-                {"error": "%s не поднят" % provider}, ensure_ascii=False).encode("utf-8")]
+                {"error": "%s РЅРµ РїРѕРґРЅСЏС‚" % provider}, ensure_ascii=False).encode("utf-8")]
     o = to_openai({**body, "model": clean})
     hdr = dict(provider_headers(provider))
     stream = bool(body.get("stream"))
@@ -1108,7 +1232,7 @@ class Router(BaseHTTPRequestHandler):
         except Exception:  # noqa: BLE001
             body = {}
         if os.path.isfile(STOP_FILE):
-            self._json({"error": "ROUTER_STOP: роутер остановлен"}, 503)
+            self._json({"error": "ROUTER_STOP: СЂРѕСѓС‚РµСЂ РѕСЃС‚Р°РЅРѕРІР»РµРЅ"}, 503)
             return
         if path == "/ui/cmd":
             log("POST /ui/cmd cmd=%s" % body.get("cmd"))
@@ -1169,7 +1293,7 @@ def main():
     def stopper():
         while True:
             if os.path.isfile(STOP_FILE):
-                log("LLM_ROUTER STOP по файлу ROUTER_STOP")
+                log("LLM_ROUTER STOP РїРѕ С„Р°Р№Р»Сѓ ROUTER_STOP")
                 srv.shutdown()
                 break
             time.sleep(2)
@@ -1183,3 +1307,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

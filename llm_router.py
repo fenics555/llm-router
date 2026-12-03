@@ -1062,6 +1062,12 @@ def to_openai(body):
                      ("num_predict", "max_tokens"), ("seed", "seed")):
         if src in opts:
             o[dst] = opts[src]
+    for k in ("tools", "tool_choice", "functions", "function_call",
+              "parallel_tool_calls", "response_format", "max_tokens",
+              "temperature", "top_p", "stop", "presence_penalty",
+              "frequency_penalty", "seed", "user"):
+        if k in body:
+            o[k] = body[k]
     return o
 
 ASYNC_CMDS = {"model_switch", "memory_free"}

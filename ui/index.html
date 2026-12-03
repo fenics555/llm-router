@@ -34,8 +34,11 @@ main{display:grid;grid-template-columns:1fr 1fr;gap:14px;padding:14px 18px}
 .panel{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:14px}
 .panel h2{font-size:14px;font-weight:600;margin-bottom:10px;color:var(--muted);text-transform:uppercase;letter-spacing:.5px}
 .gauge{margin-bottom:10px}
-.gauge .lbl{display:flex;justify-content:space-between;font-size:12.5px;margin-bottom:4px}
-.gauge .lbl b{font-family:var(--mono)}
+.gauges{display:grid;grid-template-columns:1fr 1fr;gap:8px 14px;margin-bottom:10px}
+.gauges .gauge{margin-bottom:0}
+.gauge .lbl{display:flex;justify-content:space-between;gap:8px;font-size:12.5px;margin-bottom:4px}
+.gauge .lbl span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.gauge .lbl b{font-family:var(--mono);white-space:nowrap}
 .bar{height:10px;border-radius:6px;background:var(--bg2);overflow:hidden}
 .bar i{display:block;height:100%;background:var(--accent);border-radius:6px;transition:width .4s}
 .bar i.hot{background:var(--err)}
@@ -74,12 +77,12 @@ footer{padding:10px 18px;color:var(--muted);font-size:12px;border-top:1px solid 
 <main>
  <section class="panel">
   <h2>Железо — автообновление каждые 4 с</h2>
-  <div class="gauge"><div class="lbl"><span>VRAM (RTX 5060 Ti 16 ГБ)</span><b id="vramv">—</b></div><div class="bar"><i id="vrambar" style="width:0"></i></div></div>
-  <div class="gauge"><div class="lbl"><span>RAM (64 ГБ)</span><b id="ramv">—</b></div><div class="bar"><i id="rambar" style="width:0"></i></div></div>
-  <div class="gauge"><div class="lbl"><span>CPU (Ultra 9 285K)</span><b id="cpuval">—</b></div><div class="bar"><i id="cpubar" style="width:0"></i></div></div>
-  <div class="gauge"><div class="lbl"><span>GPU <span id="gpusrc"></span></span><b id="gpuval">—</b></div><div class="bar"><i id="gpubar" style="width:0"></i></div></div>
-  <table id="adapters"><tr><th>Адаптер</th><th>%</th><th>VRAM</th><th>Всего</th><th>°C</th></tr></table>
-  <div class="msg" id="hwtemps"></div>
+  <div class="gauges">
+   <div class="gauge"><div class="lbl"><span>CPU (Ultra 9 285K)</span><b id="cpuval">—</b></div><div class="bar"><i id="cpubar" style="width:0"></i></div></div>
+   <div class="gauge"><div class="lbl"><span>GPU <span id="gpuname">—</span></span><b id="gpuval">—</b></div><div class="bar"><i id="gpubar" style="width:0"></i></div></div>
+   <div class="gauge"><div class="lbl"><span>VRAM</span><b id="vramv">—</b></div><div class="bar"><i id="vrambar" style="width:0"></i></div></div>
+   <div class="gauge"><div class="lbl"><span>RAM</span><b id="ramv">—</b></div><div class="bar"><i id="rambar" style="width:0"></i></div></div>
+  </div>
   <table id="engines"><tr><th>Движок</th><th>PriorityClass</th></tr></table>
   <div class="msg" id="hwmisc"></div>
  </section>
@@ -149,22 +152,23 @@ function setBar(barId,valId,val,max,txt){const b=$(barId),v=$(valId);const p=max
 let provNames=[],health={};
 async function refreshHw(){
  const h=await getJ('/ui/hw');if(!h.ok)return;
- const d=(v)=>(v===null||v===undefined)?'—':v;
+ const deg=(v)=>(v===null||v===undefined)?'—':(v+' °C');
+ const best=(h.adapters||[]).slice().sort((a,b)=>(b.vram_total_mib||0)-(a.vram_total_mib||0))[0]||{};
  const used=h.vram_used_mib;
- setBar('vrambar','vramv',used<0?0:(used||0),16384,used===null||used<0?'—':(used+' / 16384 MiB'));
+ const vtot=h.vram_total_mib||best.vram_total_mib||16384;
+ setBar('vrambar','vramv',used<0?0:(used||0),vtot,used===null||used<0?'—':(used+' / '+vtot+' MiB'));
  const ram=h.ram||{};
- setBar('rambar','ramv',ram.load_pct||0,100,(ram.total_mb>0?((ram.total_mb-ram.avail_mb)+' / '+ram.total_mb+' MB'):'—'));
- setBar('cpubar','cpuval',h.cpu_pct<0?0:(h.cpu_pct||0),100,(h.cpu_pct===null?'—':h.cpu_pct+' %'));
- const gp=h.gpu_pct;
- setBar('gpubar','gpuval',gp<0?0:(gp||0),100,(gp===null?'—':gp+' %'));
- $('gpusrc').textContent=h.gpu_pct_source?('(источник: '+h.gpu_pct_source+')'):'';
+ const rused=(ram.total_mb>0&&ram.avail_mb>=0)?(ram.total_mb-ram.avail_mb):0;
+ setBar('rambar','ramv',ram.load_pct<0?0:(ram.load_pct||0),100,ram.total_mb>0?(rused+' / '+ram.total_mb+' МБ'):'—');
+ const cp=h.cpu_pct;
+ setBar('cpubar','cpuval',cp<0?0:(cp||0),100,cp===null||cp<0?'—':(cp+' % · '+deg(h.temp_cpu_c)));
+ const gp=best.pct!=null?best.pct:h.gpu_pct;
+ const gt=best.temp_c!=null?best.temp_c:h.temp_gpu_c;
+ $('gpuname').textContent=best.name||'GPU';
+ setBar('gpubar','gpuval',gp<0?0:(gp||0),100,gp===null||gp<0?'—':(gp+' % · '+deg(gt)));
  const eng=$('engines');eng.innerHTML='<tr><th>Движок</th><th>PriorityClass</th></tr>';
  (h.processes||[]).forEach(p=>{const tr=eng.insertRow(-1);tr.insertCell(0).textContent=p.ProcessName||p.process||'?';tr.insertCell(1).textContent=p.Priority||p.priority||'—';});
- const at=$('adapters');at.innerHTML='<tr><th>Адаптер</th><th>%</th><th>VRAM</th><th>Всего</th><th>°C</th></tr>';
- (h.adapters||[]).forEach(a=>{const tr=at.insertRow(-1);tr.insertCell(0).textContent=d(a.name);tr.insertCell(1).textContent=d(a.pct);tr.insertCell(2).textContent=d(a.vram_used_mib);tr.insertCell(3).textContent=d(a.vram_total_mib);tr.insertCell(4).textContent=d(a.temp_c);});
- $('hwtemps').textContent='T CPU '+d(h.temp_cpu_c)+' °C · T GPU '+d(h.temp_gpu_c)+' °C · источник '+d(h.temp_source);
- const src=h.hw_sources||{};
- $('hwmisc').textContent='control-порт Strata: '+(h.control_port||'нет живого')+' · источники: '+(Object.keys(src).length?Object.keys(src).map(k=>k+'='+d(src[k])).join(' · '):'—');
+ $('hwmisc').textContent='control-порт Strata: '+(h.control_port||'нет живого');
  const rt=$('rt-chip');rt.textContent='память: '+(used===null||used<0?'?':used+' MiB VRAM');rt.className='chip '+((used===null||used<0)?'':(used<2000?'ok':'err'));
 }
 async function refreshStatus(){

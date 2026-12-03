@@ -3,6 +3,7 @@
   "class": "Г",
   "version": "V1.0",
   "port": 11510,
+  "bind_host": "0.0.0.0",
   "control_ports": [47831, 8791],
   "vram_wait_mib": 1600,
   "ollama_base": "http://127.0.0.1:11434",

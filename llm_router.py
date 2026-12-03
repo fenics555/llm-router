@@ -993,9 +993,10 @@ class Router(BaseHTTPRequestHandler):
 def main():
     if os.path.isfile(STOP_FILE):
         os.remove(STOP_FILE)
-    srv = ThreadingHTTPServer(("127.0.0.1", PORT), Router)
-    log("LLM_ROUTER LISTEN 127.0.0.1:%d default=%s providers=%s"
-        % (PORT, S.get("default_provider"), ",".join(S.get("providers") or {})))
+    bind_host = S.get("bind_host", "0.0.0.0")
+    srv = ThreadingHTTPServer((bind_host, PORT), Router)
+    log("LLM_ROUTER LISTEN %s:%d default=%s providers=%s"
+        % (bind_host, PORT, S.get("default_provider"), ",".join(S.get("providers") or {})))
     _auto_rotate_logs()
 
     def rotator():

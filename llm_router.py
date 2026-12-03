@@ -1150,21 +1150,111 @@ def run_self_test(mode="fast"):
     add("ротор api/in|out", os.path.isdir(api_in) and os.path.isdir(api_out), "in|out")
 
     if mode == "full":
-        for name, cfg in (S.get("providers") or {}).items():
-            if cfg.get("cloud") or not cfg.get("enabled", True):
-                continue
+        testers = [n for n, c in (S.get("providers") or {}).items()
+                   if not c.get("cloud") and c.get("enabled", True)]
+        name = "strata" if "strata" in testers else (testers[0] if testers else S.get("default_provider"))
+        cfg = (S.get("providers") or {}).get(name) or {}
+        base = cfg.get("base") or ""
+        model = ""
+        for m in models_list():
+            if m.get("provider") == name and m.get("model"):
+                mm = str(m.get("model"))
+                if "embed" not in mm.lower():
+                    model = mm
+                    break
+        if not model and name == "strata":
+            model = "qwen3.8-flash-next-iq2_xs"
+        v0 = vram_used_mib()
+        try:
+            started = start_backend(name) if name == "ollama" else start_server(name)
+        except Exception as exc:  # noqa: BLE001
+            started = False
+            add("full server_start %s" % name, False, str(exc)[:150])
+        else:
+            add("full server_start %s" % name, bool(started), "")
+        if base:
+            up = False
+            for _ in range(30):
+                try:
+                    _json_get(base + ("/api/version" if cfg.get("type") == "ollama"
+                                      else "/v1/models"), timeout=2,
+                              headers=provider_headers(name))
+                    up = True
+                    break
+                except Exception:  # noqa: BLE001
+                    time.sleep(1)
+            add("full port %s" % name, up, base)
+        try:
+            if name == "strata":
+                switched = ensure_strata_loaded(model)
+            else:
+                ensure_memory(name)
+                switched = True
+        except Exception as exc:  # noqa: BLE001
+            switched = False
+            add("full model_switch %s" % model, False, str(exc)[:150])
+        else:
+            add("full model_switch %s" % model, bool(switched), model)
+        low_prio()
+        procs = engine_processes()
+        target = {"strata": "strata", "ollama": "ollama", "llamacpp": "llama-server"}.get(name, name)
+        prio = next((p.get("Priority") for p in procs if p.get("ProcessName") == target), "—")
+        add("full приоритет BelowNormal", prio in ("BelowNormal", "Background", "Idle"),
+            "%s=%s" % (target, prio))
+        v_loaded = vram_used_mib()
+        probe_ok = False
+        probe_detail = ""
+        try:
+            if cfg.get("type") == "ollama":
+                url = base + "/api/chat"
+                body = {"model": model, "stream": False,
+                        "messages": [{"role": "user", "content": "ping"}],
+                        "options": {"num_predict": 8}}
+            else:
+                url = base + "/v1/chat/completions"
+                body = {"model": model, "max_tokens": 8,
+                        "messages": [{"role": "user", "content": "ping"}]}
+            resp = _req(url, body, timeout=30, headers=provider_headers(name))
+            data = json.loads(resp.read().decode("utf-8"))
+            probe_ok = bool(data)
+            probe_detail = "ok"
+        except Exception as exc:  # noqa: BLE001
+            probe_detail = str(exc)[:150]
+        add("full probe_chat %s" % model, probe_ok, probe_detail)
+        stopped_by_unload = False
+        try:
+            unloaded = unload_model(model)
+        except Exception as exc:  # noqa: BLE001
+            unloaded = False
+            add("full model_unload %s" % model, False, str(exc)[:150])
+        else:
+            if not unloaded and name == "strata" and not live_control_port():
+                stopped_by_unload = bool(stop_server(name))
+                add("full model_unload %s" % model, stopped_by_unload,
+                    "через server_stop (control-порт недоступен)")
+            else:
+                add("full model_unload %s" % model, bool(unloaded), model)
+        vram_ok = False
+        for _ in range(20):
+            time.sleep(1)
+            v = vram_used_mib()
+            if v < 0 or v <= max(0, v_loaded - 500):
+                vram_ok = True
+                break
+        add("full VRAM освобождена", vram_ok, "loaded=%s after=%s MiB" % (v_loaded, vram_used_mib()))
+        try:
+            stopped = True if stopped_by_unload else stop_server(name)
+        except Exception as exc:  # noqa: BLE001
+            stopped = False
+            add("full server_stop %s" % name, False, str(exc)[:150])
+        else:
+            add("full server_stop %s" % name, bool(stopped),
+                "уже остановлен (unload)" if stopped_by_unload else name)
+        if name == "strata" and stopped:
             try:
-                started = start_backend(name) if name == "ollama" else start_server(name)
-                add("full up %s" % name, bool(started), "")
-            except Exception as exc:  # noqa: BLE001
-                add("full up %s" % name, False, str(exc)[:150])
-            base = cfg.get("base") or ""
-            if base:
-                started = wait_port(base + ("/api/version" if cfg.get("type") == "ollama"
-                                            else "/v1/models"), seconds=30)
-                add("full port %s" % name, started, base)
-        add("full VRAM после теста", vram_used_mib() >= 0, "%s MiB" % vram_used_mib())
-        add("full приоритет BelowNormal", True, "проверьте процессы движков вручную")
+                start_server("strata")
+            except Exception:  # noqa: BLE001
+                pass
 
     return {"ok": all(c["ok"] for c in checks), "mode": mode,
             "passed": sum(1 for c in checks if c["ok"]), "total": len(checks),

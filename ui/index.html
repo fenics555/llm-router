@@ -148,6 +148,9 @@ const $=(id)=>document.getElementById(id);
 const esc=(s)=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 async function getJ(u){const r=await fetch(u);return r.json();}
 async function cmd(o){const r=await fetch('/ui/cmd',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(o)});return r.json();}
+function fmtSwitch(r){return r.ok?('default='+r.default+' · бэкап '+(r.backup||'—')):(r.error||'ошибка');}
+function fmtFree(r){return r.ok?((r.action||'memory_free')+' → VRAM '+(r.vram_used_mib||'—')+' MiB'):(r.error||'ошибка');}
+async function cmdWait(o,msgEl,btn,f){const res=await cmd(o);if(res.async){msgEl.textContent='Выполняется… '+(res.task||'');let q=res;for(let i=0;i<80&&q.status!=='done';i++){await new Promise(s=>setTimeout(s,3000));q=await cmd({cmd:'cmd_status',task:res.task});}msgEl.textContent=f(q.result||{});}else{msgEl.textContent=f(res);}if(btn)btn.classList.remove('busy');}
 function setBar(barId,valId,val,max,txt){const b=$(barId),v=$(valId);const p=max>0?Math.min(100,val/max*100):0;b.style.width=p+'%';b.className=p>90?'hot':(p>70?'warm':'');v.textContent=txt;}
 let provNames=[],health={};
 async function refreshHw(){
@@ -192,7 +195,7 @@ async function refreshModels(){
   const row=document.createElement('div');row.className='mrow';
   row.innerHTML='<span>'+esc(m.name||m)+' <span class="meta">'+esc(m.provider||'')+'</span></span>';
   const b=document.createElement('button');b.textContent='Активировать';
-  b.onclick=async()=>{b.classList.add('busy');const res=await cmd({cmd:'model_switch',provider:m.provider||String(m.name||'').split(':')[0],model:m.name||m,apply:true});b.classList.remove('busy');$('memmsg').textContent='model_switch: '+(res.ok?('default='+res.default+' · бэкап '+(res.backup||'—')):(res.error||'ошибка'));};
+  b.onclick=async()=>{b.classList.add('busy');await cmdWait({cmd:'model_switch',provider:m.provider||String(m.name||'').split(':')[0],model:m.name||m,apply:true},$('memmsg'),b,fmtSwitch);};
   row.appendChild(b);box.appendChild(row);
  });
 }
@@ -208,7 +211,7 @@ async function refreshLog(){
  (r.log||[]).forEach(l=>{const d=document.createElement('div');if(/error|отказ|crash/i.test(l))d.className='err';d.textContent=l;box.appendChild(d);});
  box.scrollTop=box.scrollHeight;
 }
-async function memFree(target,btn){btn.classList.add('busy');const res=await cmd({cmd:'memory_free',target,apply:true});btn.classList.remove('busy');$('memmsg').textContent=res.ok?(res.action+' → VRAM '+res.vram_used_mib+' MiB'):(res.error||'ошибка');}
+async function memFree(target,btn){btn.classList.add('busy');await cmdWait({cmd:'memory_free',target,apply:true},$('memmsg'),btn,fmtFree);}
 $('mem-strata').onclick=e=>memFree('strata',e.target);
 $('mem-ollama').onclick=e=>memFree('ollama',e.target);
 $('radd').onclick=async()=>{const res=await cmd({cmd:'route_add',model:$('rmodel').value,provider:$('rprov').value,apply:true});$('routemsg').textContent=res.ok?'маршрут сохранён':(res.error||'ошибка');refreshRoutes();};

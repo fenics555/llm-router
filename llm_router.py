@@ -126,7 +126,7 @@ def strata_key():
     """Вечный ключ Strata: из native-instance JSON (fix из плана), env — override."""
     d = os.path.expandvars(str(S.get("native_instances_dir", "")))
     try:
-        files = sorted(os.listdir(d))
+        files = sorted(os.listdir(d), key=lambda f: os.path.getmtime(os.path.join(d, f)))
         if files:
             with open(os.path.join(d, files[-1]), "r", encoding="utf-8") as fh:
                 key = str(json.load(fh).get("api_key") or "")
@@ -880,22 +880,63 @@ def to_openai(body):
             o[dst] = opts[src]
     return o
 
+ASYNC_CMDS = {"model_switch", "memory_free"}
+UI_TASKS = {}
+
+
 def ui_dispatch(cmd):
     """HTTP-мост к реестру команд адаптера (тот же закон писаря: write только с apply)."""
     import llm_router_api_adapter as ad
     api = ad.build_api()
     name = str(cmd.get("cmd") or "")
+    if name == "cmd_status":
+        t = UI_TASKS.get(str(cmd.get("task") or ""))
+        return {"ok": bool(t), "task": cmd.get("task"),
+                "status": (t or {}).get("status", "error"), "result": (t or {}).get("result")}
     entry = api.commands.get(name)
     if entry is None:
         return {"ok": False, "error": "unknown cmd", "known": sorted(api.commands)}
     handler, read = entry
     if not read and cmd.get("apply") is not True:
         return {"ok": False, "dry_run": True, "error": "write-команда: нужен apply: true"}
+    if name in ASYNC_CMDS:
+        return _ui_async(name, handler, cmd)
     try:
         res = handler(cmd)
     except Exception as exc:  # noqa: BLE001
         res = {"ok": False, "error": str(exc)[:200]}
     return res if isinstance(res, dict) and "ok" in res else {"ok": True, "result": res}
+
+
+def _ui_async(name, handler, cmd):
+    """Долгая write-команда: сразу «Выполняется…», работа в потоке, прогресс в живом логе."""
+    task = "%s-%s" % (name, datetime.datetime.now().strftime("%H%M%S%f"))
+    UI_TASKS[task] = {"cmd": name, "status": "Выполняется…"}
+    done = threading.Event()
+
+    def monitor():
+        while not done.wait(3):
+            try:
+                log("async %s: выполняется, VRAM %s MiB (task %s)" % (name, vram_used_mib(), task))
+            except Exception:  # noqa: BLE001
+                log("async %s: выполняется… (task %s)" % (name, task))
+
+    def worker():
+        log("async %s: Выполняется… (task %s)" % (name, task))
+        t0 = time.time()
+        try:
+            res = handler(cmd)
+        except Exception as exc:  # noqa: BLE001
+            res = {"ok": False, "error": str(exc)[:200]}
+        UI_TASKS[task] = {"cmd": name, "status": "done", "result": res,
+                          "seconds": round(time.time() - t0, 1)}
+        done.set()
+        log("async %s: завершено за %.1f с (task %s) → %s" % (
+            name, time.time() - t0, task, json.dumps(res, ensure_ascii=False)[:200]))
+
+    threading.Thread(target=worker, daemon=True).start()
+    threading.Thread(target=monitor, daemon=True).start()
+    return {"ok": True, "async": True, "task": task, "status": "Выполняется…"}
 
 
 def _key(cfg, name):

@@ -72,12 +72,25 @@ footer{padding:10px 18px;color:var(--muted);font-size:12px;border-top:1px solid 
   <div class="gauge"><div class="lbl"><span>VRAM (RTX 5060 Ti 16 ГБ)</span><b id="vramv">—</b></div><div class="bar"><i id="vrambar" style="width:0"></i></div></div>
   <div class="gauge"><div class="lbl"><span>RAM (64 ГБ)</span><b id="ramv">—</b></div><div class="bar"><i id="rambar" style="width:0"></i></div></div>
   <div class="gauge"><div class="lbl"><span>CPU (Ultra 9 285K)</span><b id="cpuval">—</b></div><div class="bar"><i id="cpubar" style="width:0"></i></div></div>
+  <div class="gauge"><div class="lbl"><span>GPU <span id="gpusrc"></span></span><b id="gpuval">—</b></div><div class="bar"><i id="gpubar" style="width:0"></i></div></div>
+  <table id="adapters"><tr><th>Адаптер</th><th>%</th><th>VRAM</th><th>Всего</th><th>°C</th></tr></table>
+  <div class="msg" id="hwtemps"></div>
   <table id="engines"><tr><th>Движок</th><th>PriorityClass</th></tr></table>
   <div class="msg" id="hwmisc"></div>
  </section>
  <section class="panel">
   <h2>Провайдеры</h2>
-  <div id="providers"></div>
+   <div class="form">
+    <input id="pname" placeholder="имя провайдера">
+    <select id="ptype"><option>openai</option><option>ollama</option></select>
+    <input id="pbase" placeholder="базовый URL (напр. http://127.0.0.1:11510)">
+    <input id="pkey" placeholder="API-ключ">
+    <button id="pprobe" class="primary">Опросить и подтянуть модели</button>
+   </div>
+   <div id="providers"></div>
+   <div class="mlist" id="pmodels"></div>
+   <div class="rowbtns"><button id="padd" class="primary">Добавить выбранные</button></div>
+   <div class="msg" id="pmsg"></div>
  </section>
  <section class="panel">
   <h2>Модели — активация (Mutual Exclusion)</h2>
@@ -131,15 +144,23 @@ function setBar(barId,valId,val,max,txt){const b=$(barId),v=$(valId);const p=max
 let provNames=[],health={};
 async function refreshHw(){
  const h=await getJ('/ui/hw');if(!h.ok)return;
+ const d=(v)=>(v===null||v===undefined)?'—':v;
  const used=h.vram_used_mib;
- setBar('vrambar','vramv',used,16384,used<0?'н/д':(used+' / 16384 MiB'));
+ setBar('vrambar','vramv',used<0?0:(used||0),16384,used===null||used<0?'—':(used+' / 16384 MiB'));
  const ram=h.ram||{};
- setBar('rambar','ramv',ram.load_pct||0,100,(ram.total_mb>0?((ram.total_mb-ram.avail_mb)+' / '+ram.total_mb+' MB'):'н/д'));
- setBar('cpubar','cpuval',h.cpu_pct||0,100,(h.cpu_pct<0?'н/д':h.cpu_pct+' %'));
+ setBar('rambar','ramv',ram.load_pct||0,100,(ram.total_mb>0?((ram.total_mb-ram.avail_mb)+' / '+ram.total_mb+' MB'):'—'));
+ setBar('cpubar','cpuval',h.cpu_pct<0?0:(h.cpu_pct||0),100,(h.cpu_pct===null?'—':h.cpu_pct+' %'));
+ const gp=h.gpu_pct;
+ setBar('gpubar','gpuval',gp<0?0:(gp||0),100,(gp===null?'—':gp+' %'));
+ $('gpusrc').textContent=h.gpu_pct_source?('(источник: '+h.gpu_pct_source+')'):'';
  const eng=$('engines');eng.innerHTML='<tr><th>Движок</th><th>PriorityClass</th></tr>';
  (h.processes||[]).forEach(p=>{const tr=eng.insertRow(-1);tr.insertCell(0).textContent=p.ProcessName||p.process||'?';tr.insertCell(1).textContent=p.Priority||p.priority||'—';});
- $('hwmisc').textContent='control-порт Strata: '+(h.control_port||'нет живого');
- const rt=$('rt-chip');rt.textContent='память: '+(used<0?'?':used+' MiB VRAM');rt.className='chip '+(used<2000?'ok':'err');
+ const at=$('adapters');at.innerHTML='<tr><th>Адаптер</th><th>%</th><th>VRAM</th><th>Всего</th><th>°C</th></tr>';
+ (h.adapters||[]).forEach(a=>{const tr=at.insertRow(-1);tr.insertCell(0).textContent=d(a.name);tr.insertCell(1).textContent=d(a.pct);tr.insertCell(2).textContent=d(a.vram_used_mib);tr.insertCell(3).textContent=d(a.vram_total_mib);tr.insertCell(4).textContent=d(a.temp_c);});
+ $('hwtemps').textContent='T CPU '+d(h.temp_cpu_c)+' °C · T GPU '+d(h.temp_gpu_c)+' °C · источник '+d(h.temp_source);
+ const src=h.hw_sources||{};
+ $('hwmisc').textContent='control-порт Strata: '+(h.control_port||'нет живого')+' · источники: '+(Object.keys(src).length?Object.keys(src).map(k=>k+'='+d(src[k])).join(' · '):'—');
+ const rt=$('rt-chip');rt.textContent='память: '+(used===null||used<0?'?':used+' MiB VRAM');rt.className='chip '+((used===null||used<0)?'':(used<2000?'ok':'err'));
 }
 async function refreshStatus(){
  const s=await getJ('/gateway/status');
@@ -184,6 +205,9 @@ $('mem-ollama').onclick=e=>memFree('ollama',e.target);
 $('radd').onclick=async()=>{const res=await cmd({cmd:'route_add',model:$('rmodel').value,provider:$('rprov').value,apply:true});$('routemsg').textContent=res.ok?'маршрут сохранён':(res.error||'ошибка');refreshRoutes();};
 $('rdel').onclick=async()=>{const res=await cmd({cmd:'route_delete',model:$('rmodel').value,apply:true});$('routemsg').textContent=res.ok?'маршрут удалён':(res.error||'ошибка');refreshRoutes();};
 $('csend').onclick=async()=>{const b=$('csend');b.classList.add('busy');const res=await cmd({cmd:'probe_chat',provider:$('cprov').value,model:'ping',apply:true});b.classList.remove('busy');$('chatres').textContent=res.ok?(res.provider+' · '+res.toks+' ток. за '+res.seconds+' с = '+res.tok_per_s+' tok/s'):(res.error||'ошибка');};
+let lastProbe=null;
+$('pprobe').onclick=async()=>{const b=$('pprobe');b.classList.add('busy');const res=await cmd({cmd:'probe_models',base:$('pbase').value,type:$('ptype').value,key:$('pkey').value});b.classList.remove('busy');if(!res.ok){$('pmsg').textContent='probe_models: '+(res.error||'ошибка');return;}lastProbe={name:$('pname').value,type:res.type,base:res.base,key:$('pkey').value};const box=$('pmodels');box.innerHTML='<div class="meta">'+esc(res.url)+' · моделей: '+(res.models||[]).length+'</div>';(res.models||[]).forEach(m=>{const row=document.createElement('div');row.className='mrow';const cb=document.createElement('input');cb.type='checkbox';cb.checked=true;cb.value=m;cb.style.width='auto';row.appendChild(cb);const sp=document.createElement('span');sp.textContent=m;sp.style.flex='1';row.appendChild(sp);box.appendChild(row);});$('pmsg').textContent='опрос '+res.url+': '+(res.models||[]).length+' моделей';};
+$('padd').onclick=async()=>{if(!lastProbe){$('pmsg').textContent='сначала опросите модели';return;}const b=$('padd');b.classList.add('busy');const sel=[...$('pmodels').querySelectorAll('input[type=checkbox]')].filter(c=>c.checked).map(c=>c.value);const res=await cmd({cmd:'provider_add',name:lastProbe.name,type:lastProbe.type,base:lastProbe.base,key:lastProbe.key,apply:true});if(!res.ok){b.classList.remove('busy');$('pmsg').textContent='provider_add: '+(res.error||'ошибка');return;}let okn=0,errs=[];for(const m of sel){const r=await cmd({cmd:'route_add',model:m,provider:lastProbe.name,apply:true});if(r.ok)okn++;else errs.push(m+': '+(r.error||'ошибка'));}b.classList.remove('busy');$('pmsg').textContent='provider_add ok · маршрутов добавлено '+okn+(errs.length?(' · '+errs.join('; ')):'');refreshStatus();refreshRoutes();};
 $('lrefresh').onclick=refreshLog;
 function fillSelect(id,vals,def){const s=$(id);s.innerHTML='';vals.forEach(v=>{const o=document.createElement('option');o.value=v;o.textContent=v;if(v===def)o.selected=true;s.appendChild(o);});}
 setInterval(refreshHw,4000);setInterval(refreshStatus,4000);setInterval(refreshHealth,15000);setInterval(refreshLog,5000);setInterval(refreshModels,15000);setInterval(refreshRoutes,15000);

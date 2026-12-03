@@ -286,7 +286,7 @@ def _hw_cache_put(key, val):
     return val
 
 def _inst_key(name):
-    m = re.search(r"luid_[0-9a-fA-F]+_[0-9a-fA-F]+_phys_\d+", str(name or ""))
+    m = re.search(r"luid_[^_]+_[^_]+_phys_\d+", str(name or ""))
     return m.group(0) if m else str(name or "")
 
 def _mib(value):
@@ -314,28 +314,32 @@ def _pdh_gpu_names():
                                  ctypes.byref(c)) != 0:
         pdh.PdhCloseQuery(q)
         return None
+    pdh.PdhCollectQueryData(q)
+    time.sleep(1)
     if pdh.PdhCollectQueryData(q) != 0:
         pdh.PdhCloseQuery(q)
         return None
     size = ctypes.c_uint32(0)
-    pdh.PdhGetFormattedCounterArrayW(c, 0, ctypes.byref(size), None)
+    pdh.PdhGetFormattedCounterArrayW(c, 0x10, ctypes.byref(size), None)
     if not size.value:
         pdh.PdhCloseQuery(q)
         return None
     buf = (ctypes.c_char * size.value)()
-    if pdh.PdhGetFormattedCounterArrayW(c, 0, ctypes.byref(size), buf) != 0:
+    if pdh.PdhGetFormattedCounterArrayW(c, 0x10, ctypes.byref(size), buf) != 0:
         pdh.PdhCloseQuery(q)
         return None
-    base = int(c.value or 0)
     out = {}
     i = 0
-    while i < size.value:
-        raw = bytes(buf[i * 8:(i + 1) * 8])
-        entry = int.from_bytes(raw[:4], "little")
-        val = int.from_bytes(raw[4:8], "signed")
-        if entry > base and (entry - base) % 8 == 0 and (val & 0x80000000) == 0:
-            out[bytes(buf[entry:entry + 512]).split(b"\x00")[0].decode("utf-16-le")] = val
-        i += 8
+    while i + 12 <= size.value:
+        item = int.from_bytes(bytes(buf[i:i + 4]), "little")
+        if item < 12:
+            break
+        raw = bytes(buf[i:i + item])
+        inst = raw[4:item - 12].decode("utf-16-le", "replace")
+        val = int.from_bytes(raw[item - 8:item], "signed")
+        key = _inst_key(inst)
+        out[key] = max(out.get(key, 0), val)
+        i += item
     pdh.PdhCloseQuery(q)
     return out or None
 
@@ -383,11 +387,24 @@ def _wmi_gpu_mem():
     for r in rows or []:
         nm = r.get("Name") or r.get("name")
         try:
-            used = int(r.get("DedicatedUsage", 0) or 0) + int(r.get("SharedUsage", 0) or 0)
+            used = int(r.get("DedicatedUsage", 0) or 0)
         except (TypeError, ValueError):
             continue
         out[_inst_key(nm)] = _mib(used)
     return out or None
+
+def _nvidia_totals():
+    if not shutil.which("nvidia-smi"):
+        return []
+    out = _run(["nvidia-smi", "--query-gpu=memory.total",
+                "--format=csv,noheader,nounits"])
+    vals = []
+    for line in (out or "").splitlines():
+        try:
+            vals.append(int(line))
+        except ValueError:
+            pass
+    return vals
 
 def _run(cmd, timeout=12):
     try:
@@ -479,18 +496,24 @@ def hw_stats(cmd=None):
                 pct_src = "rocm-smi"
         mem_map = _wmi_gpu_mem()
         mem_src = "wmi" if mem_map else None
+        total_map = {}
         if not mem_map and shutil.which("nvidia-smi"):
-            out = _run(["nvidia-smi", "--query-gpu=memory.used",
+            out = _run(["nvidia-smi", "--query-gpu=memory.used,memory.total",
                         "--format=csv,noheader,nounits"])
             try:
-                mem_map = {"nvidia-smi": int(out.splitlines()[0])}
+                used, total = [int(x) for x in out.splitlines()[0].split(",")]
+                mem_map = {"nvidia-smi": used}
+                total_map = {"nvidia-smi": total}
                 mem_src = "nvidia-smi"
             except (AttributeError, IndexError, ValueError):
                 pass
         names = sorted(set(pct_map or {}) | set(mem_map or {}))
         adapters = [{"name": n, "pct": (pct_map or {}).get(n),
                      "vram_used_mib": (mem_map or {}).get(n),
-                     "vram_total_mib": None, "temp_c": None} for n in names]
+                     "vram_total_mib": total_map.get(n), "temp_c": None} for n in names]
+        totals = _nvidia_totals()
+        if len(adapters) == 1 and totals and adapters[0]["vram_total_mib"] is None:
+            adapters[0]["vram_total_mib"] = totals[0]
         temp_cpu = temp_gpu = None
         temp_src = None
         for ns, cls in (("root/LibreHardwareMonitor", "Sensor"),
@@ -521,8 +544,10 @@ def hw_stats(cmd=None):
             if a["name"] in ("nvidia-smi", "rocm-smi") and temp_gpu is not None:
                 a["temp_c"] = round(temp_gpu, 1)
         hw = {"ok": True,
-              "vram_used_mib": (max(mem_map.values()) if mem_map
-                                else vram_used_mib()),
+              "vram_used_mib": (sum(mem_map.values()) if mem_map
+                                 else vram_used_mib()),
+              "vram_total_mib": (sum(total_map.values()) if total_map
+                                 else (totals[0] if totals else None)),
               "ram": ram_stats(), "cpu_pct": cpu_pct(),
               "processes": engine_processes(), "control_port": live_control_port(),
               "gpu_pct": gpu_pct_max(pct_map), "gpu_pct_source": pct_src,

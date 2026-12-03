@@ -66,6 +66,26 @@ def h_status(cmd):
 def h_models_list(cmd):
     return {"ok": True, "models": engine.models_list()}
 
+def h_probe_models(cmd):
+    """Опрос произвольного base URL: /api/tags (ollama) или /v1/models (openai)."""
+    base = str(cmd.get("base") or "").rstrip("/")
+    if not base:
+        return {"ok": False, "error": "нужен base URL"}
+    typ = str(cmd.get("type") or "openai")
+    path = "/api/tags" if typ == "ollama" else "/v1/models"
+    headers = {"Authorization": "Bearer %s" % cmd.get("key")} if cmd.get("key") else None
+    try:
+        data = engine._json_get(base + path, timeout=10, headers=headers)
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": "probe: %s" % str(exc)[:150], "url": base + path}
+    raw = (data.get("models") or data.get("data")) if isinstance(data, dict) else None
+    names = []
+    for m in raw or []:
+        name = m if isinstance(m, str) else (m.get("name") or m.get("id") if isinstance(m, dict) else "")
+        if name:
+            names.append(str(name))
+    return {"ok": True, "base": base, "type": typ, "url": base + path, "models": names}
+
 def h_log_tail(cmd):
     n = int(cmd.get("lines") or 20)
     try:
@@ -322,6 +342,7 @@ def build_api():
     api.register("settings_get", h_settings_get, read=True)
     api.register("health_check", h_health_check, read=True)
     api.register("hw_stats", h_hw_stats, read=True)
+    api.register("probe_models", h_probe_models, read=True)
     api.register("stats_get", h_stats_get, read=True)
     api.register("provider_add", h_provider_add, read=False)
     api.register("provider_edit", h_provider_edit, read=False)

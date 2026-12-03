@@ -20,6 +20,7 @@ import datetime
 import json
 import os
 import re
+import shutil
 import subprocess
 import threading
 import time
@@ -271,10 +272,268 @@ def engine_processes():
             out.append({"Id": pid, "ProcessName": name[:-4], "Priority": prio})
     return out
 
+HW_CACHE = {}
+HW_TTL = 10
+
+def _hw_cache_get(key):
+    hit = HW_CACHE.get(key)
+    if hit and time.time() - hit[0] < HW_TTL:
+        return hit[1]
+    return None
+
+def _hw_cache_put(key, val):
+    HW_CACHE[key] = (time.time(), val)
+    return val
+
+def _inst_key(name):
+    m = re.search(r"luid_[0-9a-fA-F]+_[0-9a-fA-F]+_phys_\d+", str(name or ""))
+    return m.group(0) if m else str(name or "")
+
+def _mib(value):
+    try:
+        num = int(value)
+    except (TypeError, ValueError):
+        return None
+    return num // 1048576 if num > 262144 else num
+
+def _pdh_gpu_names():
+    import ctypes
+    try:
+        pdh = ctypes.WinDLL("pdh.dll")
+    except Exception:  # noqa: BLE001
+        return None
+    pdh.PdhOpenQuery.restype = ctypes.c_long
+    pdh.PdhAddEnglishCounterW.restype = ctypes.c_long
+    pdh.PdhCollectQueryData.restype = ctypes.c_long
+    pdh.PdhGetFormattedCounterArrayW.restype = ctypes.c_long
+    q = ctypes.c_void_p(0)
+    if pdh.PdhOpenQuery(None, None, ctypes.byref(q)) != 0:
+        return None
+    c = ctypes.c_void_p(0)
+    if pdh.PdhAddEnglishCounterW(q, r"\GPU Engine(*)\Utilization Percentage", 0,
+                                 ctypes.byref(c)) != 0:
+        pdh.PdhCloseQuery(q)
+        return None
+    if pdh.PdhCollectQueryData(q) != 0:
+        pdh.PdhCloseQuery(q)
+        return None
+    size = ctypes.c_uint32(0)
+    pdh.PdhGetFormattedCounterArrayW(c, 0, ctypes.byref(size), None)
+    if not size.value:
+        pdh.PdhCloseQuery(q)
+        return None
+    buf = (ctypes.c_char * size.value)()
+    if pdh.PdhGetFormattedCounterArrayW(c, 0, ctypes.byref(size), buf) != 0:
+        pdh.PdhCloseQuery(q)
+        return None
+    base = int(c.value or 0)
+    out = {}
+    i = 0
+    while i < size.value:
+        raw = bytes(buf[i * 8:(i + 1) * 8])
+        entry = int.from_bytes(raw[:4], "little")
+        val = int.from_bytes(raw[4:8], "signed")
+        if entry > base and (entry - base) % 8 == 0 and (val & 0x80000000) == 0:
+            out[bytes(buf[entry:entry + 512]).split(b"\x00")[0].decode("utf-16-le")] = val
+        i += 8
+    pdh.PdhCloseQuery(q)
+    return out or None
+
+def _ps_json(cmd, timeout=12):
+    if not shutil.which("powershell"):
+        return None
+    try:
+        p = subprocess.run(["powershell", "-NoProfile", "-NonInteractive",
+                            "-ExecutionPolicy", "Bypass", "-Command", cmd],
+                           capture_output=True, text=True, timeout=timeout,
+                           creationflags=CNW)
+    except Exception:  # noqa: BLE001
+        return None
+    txt = (p.stdout or "").strip()
+    if not txt:
+        return None
+    try:
+        obj = json.loads(txt)
+    except Exception:  # noqa: BLE001
+        return None
+    return obj if isinstance(obj, list) else [obj]
+
+def _wmi_gpu_pct():
+    rows = _ps_json("try { Get-CimInstance -Namespace root/cimv2 -ClassName "
+                    "Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine "
+                    "| Select-Object Name,UtilizationPercentage | ConvertTo-Json -Compress "
+                    "} catch { }")
+    out = {}
+    for r in rows or []:
+        nm = r.get("Name") or r.get("name")
+        try:
+            pct = int(r.get("UtilizationPercentage", r.get("utilizationpercentage", 0)))
+        except (TypeError, ValueError):
+            continue
+        if pct >= 0:
+            out[_inst_key(nm)] = max(out.get(_inst_key(nm), 0), pct)
+    return out or None
+
+def _wmi_gpu_mem():
+    rows = _ps_json("try { Get-CimInstance -Namespace root/cimv2 -ClassName "
+                    "Win32_PerfFormattedData_GPUPerformanceCounters_GPUAdapterMemory "
+                    "| Select-Object Name,DedicatedUsage,SharedUsage | ConvertTo-Json -Compress "
+                    "} catch { }")
+    out = {}
+    for r in rows or []:
+        nm = r.get("Name") or r.get("name")
+        try:
+            used = int(r.get("DedicatedUsage", 0) or 0) + int(r.get("SharedUsage", 0) or 0)
+        except (TypeError, ValueError):
+            continue
+        out[_inst_key(nm)] = _mib(used)
+    return out or None
+
+def _run(cmd, timeout=12):
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+                           creationflags=CNW)
+    except Exception:  # noqa: BLE001
+        return None
+    out = (p.stdout or "").strip()
+    return out or None
+
+def _nvidia_gpu_temp():
+    if not shutil.which("nvidia-smi"):
+        return None
+    out = _run(["nvidia-smi", "--query-gpu=temperature.gpu",
+                "--format=csv,noheader,nounits"])
+    try:
+        return int(out.splitlines()[0])
+    except (IndexError, ValueError):
+        return None
+
+def _wmi_temps(namespace, cls):
+    rows = _ps_json("try { Get-CimInstance -Namespace %s -ClassName %s | "
+                    "Select-Object Name,SensorType,Value | ConvertTo-Json -Compress "
+                    "} catch { }" % (namespace, cls))
+    cpu = gpu = None
+    for r in rows or []:
+        st = str(r.get("SensorType", r.get("sensortype", "") or "")).lower()
+        if st != "temperature":
+            continue
+        try:
+            val = float(r.get("Value", r.get("value")))
+        except (TypeError, ValueError):
+            continue
+        nm = str(r.get("Name", r.get("name", "") or "").lower())
+        if "cpu" in nm:
+            cpu = val if cpu is None else max(cpu, val)
+        elif "gpu" in nm:
+            gpu = val if gpu is None else max(gpu, val)
+    return cpu, gpu
+
+def _thermal_zone_temp():
+    rows = _ps_json("try { Get-CimInstance -Namespace root/WMI -ClassName "
+                    "MSAcpi_ThermalZoneTemperature | Select-Object CurrentTemperature "
+                    "| ConvertTo-Json -Compress } catch { }")
+    best = None
+    for r in rows or []:
+        try:
+            c = float(r.get("CurrentTemperature", r.get("currenttemperature"))) / 10.0 - 273.15
+        except (TypeError, ValueError):
+            continue
+        best = c if best is None else max(best, c)
+    return best
+
+def _rocm_temp():
+    if not shutil.which("rocm-smi"):
+        return None
+    out = _run(["rocm-smi", "--showtemp"])
+    m = re.search(r"(\d+(?:\.\d+)?)", out or "")
+    return float(m.group(1)) if m else None
+
+def gpu_pct_max(mapping):
+    return max(mapping.values()) if mapping else None
+
 def hw_stats(cmd=None):
-    return {"ok": True, "vram_used_mib": vram_used_mib(), "ram": ram_stats(),
-            "cpu_pct": cpu_pct(), "processes": engine_processes(),
-            "control_port": live_control_port()}
+    cached = _hw_cache_get("hw")
+    if cached is None:
+        sources = {}
+        pct_map = None
+        pct_src = None
+        for lvl in ("pdh", "wmi"):
+            with LOCK:
+                pct_map = _pdh_gpu_names() if lvl == "pdh" else _wmi_gpu_pct()
+            if pct_map:
+                pct_src = lvl
+                break
+        if not pct_map and shutil.which("nvidia-smi"):
+            out = _run(["nvidia-smi", "--query-gpu=utilization.gpu",
+                        "--format=csv,noheader,nounits"])
+            try:
+                pct_map = {"nvidia-smi": int(out.splitlines()[0])}
+                pct_src = "nvidia-smi"
+            except (AttributeError, IndexError, ValueError):
+                pass
+        if not pct_map and shutil.which("rocm-smi"):
+            out = _run(["rocm-smi", "--showuse"])
+            m = re.search(r"(\d+(?:\.\d+)?)", out or "")
+            if m:
+                pct_map = {"rocm-smi": float(m.group(1))}
+                pct_src = "rocm-smi"
+        mem_map = _wmi_gpu_mem()
+        mem_src = "wmi" if mem_map else None
+        if not mem_map and shutil.which("nvidia-smi"):
+            out = _run(["nvidia-smi", "--query-gpu=memory.used",
+                        "--format=csv,noheader,nounits"])
+            try:
+                mem_map = {"nvidia-smi": int(out.splitlines()[0])}
+                mem_src = "nvidia-smi"
+            except (AttributeError, IndexError, ValueError):
+                pass
+        names = sorted(set(pct_map or {}) | set(mem_map or {}))
+        adapters = [{"name": n, "pct": (pct_map or {}).get(n),
+                     "vram_used_mib": (mem_map or {}).get(n),
+                     "vram_total_mib": None, "temp_c": None} for n in names]
+        temp_cpu = temp_gpu = None
+        temp_src = None
+        for ns, cls in (("root/LibreHardwareMonitor", "Sensor"),
+                        ("root/OpenHardwareMonitor", "Sensor")):
+            cpu, gpu = _wmi_temps(ns, cls)
+            if cpu is not None or gpu is not None:
+                temp_cpu, temp_gpu = cpu, gpu
+                temp_src = ns
+                break
+        if temp_cpu is None:
+            tz = _thermal_zone_temp()
+            if tz is not None:
+                temp_cpu = tz
+                temp_src = "root/WMI" if temp_src is None else temp_src + "+WMI"
+        if temp_gpu is None:
+            nv = _nvidia_gpu_temp()
+            if nv is not None:
+                temp_gpu = nv
+                temp_src = ("nvidia-smi" if temp_src is None
+                            else temp_src + "+nvidia-smi")
+            else:
+                rc = _rocm_temp()
+                if rc is not None:
+                    temp_gpu = rc
+                    temp_src = ("rocm-smi" if temp_src is None
+                                else temp_src + "+rocm-smi")
+        for a in adapters:
+            if a["name"] in ("nvidia-smi", "rocm-smi") and temp_gpu is not None:
+                a["temp_c"] = round(temp_gpu, 1)
+        hw = {"ok": True,
+              "vram_used_mib": (max(mem_map.values()) if mem_map
+                                else vram_used_mib()),
+              "ram": ram_stats(), "cpu_pct": cpu_pct(),
+              "processes": engine_processes(), "control_port": live_control_port(),
+              "gpu_pct": gpu_pct_max(pct_map), "gpu_pct_source": pct_src,
+              "adapters": adapters, "temp_cpu_c": (round(temp_cpu, 1)
+              if temp_cpu is not None else None),
+              "temp_gpu_c": (round(temp_gpu, 1) if temp_gpu is not None else None),
+              "temp_source": temp_src,
+              "hw_sources": {"gpu_pct": pct_src, "vram": mem_src,
+                             "temp_cpu": temp_src, "temp_gpu": temp_src}}
+        cached = _hw_cache_put("hw", hw)
+    return cached
 
 def stop_strata():
     """Гасить движок Strata через живой control-порт: engine/stop или native unload.

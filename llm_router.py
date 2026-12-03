@@ -38,12 +38,24 @@ LOG_DIR = os.path.join(_DLOG, "llm_router") if os.path.isdir(_DLOG) else os.path
 
 def load_settings():
     try:
-        with open(SETTINGS_PATH, "r", encoding="utf-8") as fh:
+        with open(SETTINGS_PATH, "r", encoding="utf-8-sig") as fh:
             return json.load(fh)
     except Exception as exc:  # noqa: BLE001
-        return {"error": "settings: %s" % exc}
+        log(f"settings error: {exc}")
+        return {"error": str(exc)}
 
 S = load_settings()
+if "error" in S:
+    log("using default settings due to error")
+    S = {
+        "port": 11510,
+        "bind_host": "127.0.0.1",
+        "providers": {},
+        "default_provider": "ollama",
+        "control_ports": [47831, 8791],
+        "vram_wait_mib": 1600,
+        "ollama_base": "http://127.0.0.1:11434",
+    }
 PORT = int(S.get("port", 11510))
 
 def log(line):
@@ -771,7 +783,7 @@ def ensure_strata_loaded(model):
     st = _json_get(base + "/api/native", headers=auth())
     insts = st.get("instances") or []
     loaded = next((i.get("model") for i in insts if i.get("status") == "ready"), None)
-    if loaded == model:
+    if loaded and loaded.strip() == model.strip():
         return
     for i in insts:
         try:

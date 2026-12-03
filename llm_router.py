@@ -465,6 +465,76 @@ def _rocm_temp():
     m = re.search(r"(\d+(?:\.\d+)?)", out or "")
     return float(m.group(1)) if m else None
 
+def _video_controllers():
+    rows = _ps_json("try { Get-CimInstance -ClassName Win32_VideoController | "
+                    "Select-Object Name,AdapterRAM | ConvertTo-Json -Compress } catch { }")
+    out = []
+    for i, r in enumerate(rows or []):
+        nm = str(r.get("Name", r.get("name", "") or "").strip())
+        try:
+            ram = int(r.get("AdapterRAM", r.get("adapterram")) or 0)
+        except (TypeError, ValueError):
+            ram = 0
+        if not nm or ram <= 0:
+            continue
+        out.append({"phys": i, "name": nm, "total_mib": _mib(ram)})
+    return out
+
+def _phys_index(key):
+    m = re.search(r"phys_(\d+)", str(key or ""))
+    return int(m.group(1)) if m else None
+
+def _lhm_device_temps(namespace):
+    hw = _ps_json("try { Get-CimInstance -Namespace %s -ClassName Hardware | "
+                  "Select-Object Identifier,Name | ConvertTo-Json -Compress } catch { }" % namespace)
+    id2name = {}
+    for r in hw or []:
+        id2name[str(r.get("Identifier", r.get("identifier", "")))] = str(
+            r.get("Name", r.get("name", "") or "").strip())
+    rows = _ps_json("try { Get-CimInstance -Namespace %s -ClassName Sensor | "
+                    "Select-Object Name,SensorType,Value,Parent | ConvertTo-Json -Compress } catch { }" % namespace)
+    out = {}
+    for r in rows or []:
+        if str(r.get("SensorType", r.get("sensortype", "") or "")).lower() != "temperature":
+            continue
+        try:
+            val = float(r.get("Value", r.get("value")))
+        except (TypeError, ValueError):
+            continue
+        dev = id2name.get(str(r.get("Parent", r.get("parent", ""))), "")
+        if not dev:
+            continue
+        out[dev] = max(out.get(dev, 0), val)
+    return out
+
+def _gpu_name_temps():
+    out = {}
+    if shutil.which("nvidia-smi"):
+        res = _run(["nvidia-smi", "--query-gpu=name,temperature.gpu",
+                    "--format=csv,noheader,nounits"])
+        for line in (res or "").splitlines():
+            parts = [x.strip() for x in line.split(",")]
+            if len(parts) >= 2:
+                try:
+                    out[parts[0]] = float(parts[1])
+                except ValueError:
+                    pass
+    return out
+
+def _gpu_name_totals():
+    out = {}
+    if shutil.which("nvidia-smi"):
+        res = _run(["nvidia-smi", "--query-gpu=name,memory.total",
+                    "--format=csv,noheader,nounits"])
+        for line in (res or "").splitlines():
+            parts = [x.strip() for x in line.split(",")]
+            if len(parts) >= 2:
+                try:
+                    out[parts[0]] = int(parts[1])
+                except ValueError:
+                    pass
+    return out
+
 def gpu_pct_max(mapping):
     return max(mapping.values()) if mapping else None
 
@@ -508,12 +578,50 @@ def hw_stats(cmd=None):
             except (AttributeError, IndexError, ValueError):
                 pass
         names = sorted(set(pct_map or {}) | set(mem_map or {}))
-        adapters = [{"name": n, "pct": (pct_map or {}).get(n),
-                     "vram_used_mib": (mem_map or {}).get(n),
-                     "vram_total_mib": total_map.get(n), "temp_c": None} for n in names]
+        controllers = _video_controllers()
+        by_phys = {c["phys"]: c for c in controllers}
+        lhm_t = _lhm_device_temps("root/LibreHardwareMonitor") or _lhm_device_temps("root/OpenHardwareMonitor")
+        nv_t = _gpu_name_temps()
+        nv_tot = _gpu_name_totals()
         totals = _nvidia_totals()
-        if len(adapters) == 1 and totals and adapters[0]["vram_total_mib"] is None:
-            adapters[0]["vram_total_mib"] = totals[0]
+        agg = {}
+        for n in names:
+            ctrl = by_phys.get(_phys_index(n))
+            disp = ctrl["name"] if ctrl else n
+            total_mib = nv_tot.get(disp)
+            if total_mib is None:
+                total_mib = total_map.get(n)
+            if total_mib is None:
+                total_mib = ctrl["total_mib"] if ctrl else None
+            if total_mib is None and len(names) == 1 and totals:
+                total_mib = totals[0]
+            if not total_mib and n not in ("nvidia-smi", "rocm-smi"):
+                continue
+            temp = nv_t.get(disp)
+            if temp is None:
+                low = disp.lower()
+                for key, val in lhm_t.items():
+                    if low in key.lower() or key.lower() in low:
+                        temp = val
+                        break
+            row = agg.get(disp)
+            if row is None:
+                agg[disp] = {"name": disp, "pct": (pct_map or {}).get(n),
+                             "vram_used_mib": (mem_map or {}).get(n),
+                             "vram_total_mib": total_mib,
+                             "temp_c": round(temp, 1) if temp is not None else None}
+            else:
+                pct = (pct_map or {}).get(n)
+                if row["pct"] is None or (pct is not None and pct > row["pct"]):
+                    row["pct"] = pct
+                used = (mem_map or {}).get(n)
+                if used is not None and (row["vram_used_mib"] is None or used > row["vram_used_mib"]):
+                    row["vram_used_mib"] = used
+                if row["vram_total_mib"] is None:
+                    row["vram_total_mib"] = total_mib
+                if row["temp_c"] is None and temp is not None:
+                    row["temp_c"] = round(temp, 1)
+        adapters = list(agg.values())
         temp_cpu = temp_gpu = None
         temp_src = None
         for ns, cls in (("root/LibreHardwareMonitor", "Sensor"),

@@ -1148,6 +1148,50 @@ def run_self_test(mode="fast"):
     add("лог-каталог", os.path.isdir(LOG_DIR), LOG_DIR)
     api_in, api_out = os.path.join(HERE, "api", "in"), os.path.join(HERE, "api", "out")
     add("ротор api/in|out", os.path.isdir(api_in) and os.path.isdir(api_out), "in|out")
+    try:
+        dry = to_openai({"model": "self_test", "messages": [],
+                         "tools": [{"type": "function",
+                                    "function": {"name": "self_test"}}],
+                         "tool_choice": "auto"})
+        add("tools dry: tools", "tools" in dry,
+            "ok" if "tools" in dry else "потеряны")
+        add("tools dry: tool_choice", "tool_choice" in dry,
+            dry.get("tool_choice", "потерян"))
+    except Exception as exc:  # noqa: BLE001
+        add("tools dry: tools", False, str(exc)[:150])
+        add("tools dry: tool_choice", False, str(exc)[:150])
+    fname = "selftest_%d.json" % int(time.time() * 1000)
+    try:
+        with open(os.path.join(api_in, fname), "w", encoding="utf-8") as fh:
+            json.dump({"cmd": "schema"}, fh)
+        add("file API write", True, fname)
+    except Exception as exc:  # noqa: BLE001
+        add("file API write", False, str(exc)[:150])
+    got = None
+    for _ in range(25):
+        p = os.path.join(api_out, fname)
+        if os.path.isfile(p):
+            try:
+                with open(p, encoding="utf-8") as fh:
+                    got = json.load(fh)
+            except Exception:  # noqa: BLE001
+                got = None
+            break
+        time.sleep(0.2)
+    add("file API read", got is not None,
+        fname if got is not None else "нет ответа")
+    add("file API ok", bool(got and got.get("ok")),
+        json.dumps(got, ensure_ascii=False)[:200] if got else "пусто")
+    kp = os.path.expandvars(str(S.get("kilo_jsonc", "")))
+    try:
+        with open(kp, encoding="utf-8") as fh:
+            ktxt = fh.read()
+    except Exception:  # noqa: BLE001
+        ktxt = ""
+    add("kilo.jsonc baseURL 11510", "http://127.0.0.1:11510/v1" in ktxt,
+        kp or "путь не задан")
+    add("kilo.jsonc model 3/qwen3.8", "3/qwen3.8-flash-next-iq2_xs" in ktxt,
+        "model 3/qwen3.8" if "3/qwen3.8-flash-next-iq2_xs" in ktxt else "не найден")
 
     if mode == "full":
         testers = [n for n, c in (S.get("providers") or {}).items()
@@ -1196,12 +1240,16 @@ def run_self_test(mode="fast"):
         else:
             add("full model_switch %s" % model, bool(switched), model)
         low_prio()
-        procs = engine_processes()
         target = {"strata": "strata", "ollama": "ollama", "llamacpp": "llama-server"}.get(name, name)
-        prio = next((p.get("Priority") for p in procs if p.get("ProcessName") == target), "—")
+        prio = "—"
+        for _ in range(5):
+            procs = engine_processes()
+            prio = next((p.get("Priority") for p in procs if p.get("ProcessName") == target), "—")
+            if prio != "—":
+                break
+            time.sleep(1)
         add("full приоритет BelowNormal", prio in ("BelowNormal", "Background", "Idle"),
             "%s=%s" % (target, prio))
-        v_loaded = vram_used_mib()
         probe_ok = False
         probe_detail = ""
         try:
@@ -1221,6 +1269,34 @@ def run_self_test(mode="fast"):
         except Exception as exc:  # noqa: BLE001
             probe_detail = str(exc)[:150]
         add("full probe_chat %s" % model, probe_ok, probe_detail)
+        tools_http = False
+        tools_finish = False
+        tools_calls = False
+        tools_name = False
+        tools_detail = ""
+        try:
+            tb = {"model": model,
+                  "messages": [{"role": "user",
+                                "content": "Use the get_time tool to get the current time. Call it now."}],
+                  "tools": [{"type": "function",
+                             "function": {"name": "get_time", "description": "Get current time"}}],
+                  "tool_choice": "auto", "max_tokens": 64, "temperature": 0}
+            resp = _req("http://127.0.0.1:%d/v1/chat/completions" % PORT, tb, timeout=60)
+            data = json.loads(resp.read().decode("utf-8"))
+            tools_http = True
+            ch = (data.get("choices") or [{}])[0]
+            tools_finish = ch.get("finish_reason") == "tool_calls"
+            tc = ((ch.get("message") or {}).get("tool_calls") or [])
+            tools_calls = bool(tc)
+            tools_name = bool(tc) and (tc[0].get("function") or {}).get("name") == "get_time"
+            tools_detail = json.dumps(data, ensure_ascii=False)[:200]
+        except Exception as exc:  # noqa: BLE001
+            tools_detail = str(exc)[:150]
+        add("tools live: HTTP", tools_http, "" if tools_http else tools_detail)
+        add("tools live: finish_reason", tools_finish, "" if tools_finish else tools_detail)
+        add("tools live: tool_calls", tools_calls, "" if tools_calls else tools_detail)
+        add("tools live: function", tools_name, "" if tools_name else tools_detail)
+        v_loaded = vram_used_mib()
         stopped_by_unload = False
         try:
             unloaded = unload_model(model)

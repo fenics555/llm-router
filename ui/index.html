@@ -77,6 +77,7 @@ footer{padding:10px 18px;color:var(--muted);font-size:12px;border-top:1px solid 
  <span id="st-chip" class="chip">статус: …</span>
  <span id="rt-chip" class="chip">память: …</span>
  <button id="st-top" class="primary">Самодиагностика</button>
+ <button id="rt-restart">Перезагрузить роутер</button>
 </header>
 <main>
  <section class="panel">
@@ -303,6 +304,20 @@ function renderSelfTest(res){
 $('st-fast').onclick=()=>runSelfTest('fast');
 $('st-full').onclick=()=>runSelfTest('full');
 $('st-top').onclick=()=>runSelfTest('fast');
+$('rt-restart').onclick=async()=>{
+ const b=$('rt-restart');
+ if(!confirm('Перезагрузить llm_router? Текущие запросы прервутся.'))return;
+ b.classList.add('busy');
+ b.textContent='Перезагрузка…';
+ try{await fetch('/api/restart',{method:'POST'});}catch(e){}
+ for(let i=0;i<90;i++){
+  await new Promise(r=>setTimeout(r,1000));
+  try{const r=await fetch('/api/version');if(r.ok){location.reload();return;}}catch(e){}
+ }
+ b.classList.remove('busy');
+ b.textContent='Перезагрузить роутер';
+ alert('Роутер не вернулся за 90 с');
+};
 function fillSelect(id,vals,def){const s=$(id);s.innerHTML='';vals.forEach(v=>{const o=document.createElement('option');o.value=v;o.textContent=v;if(v===def)o.selected=true;s.appendChild(o);});}
 setInterval(refreshHw,4000);setInterval(refreshStatus,4000);setInterval(refreshHealth,15000);setInterval(refreshLog,5000);setInterval(refreshModels,15000);setInterval(refreshRoutes,15000);
 refreshHw();refreshStatus();refreshHealth();refreshModels();refreshRoutes();refreshLog();

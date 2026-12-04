@@ -1360,6 +1360,18 @@ def run_self_test(mode="fast"):
             "checks": checks}
 
 
+def _restart_router():
+    import sys
+    time.sleep(0.5)
+    try:
+        os.chdir(HERE)
+        os.execv(sys.executable, [sys.executable, "-X", "utf8",
+                                  os.path.join(HERE, "llm_router.py")])
+    except Exception as exc:  # noqa: BLE001
+        log("restart: %s" % exc)
+        os._exit(1)
+
+
 def ui_dispatch(cmd):
     """HTTP-РјРѕСЃС‚ Рє СЂРµРµСЃС‚СЂСѓ РєРѕРјР°РЅРґ Р°РґР°РїС‚РµСЂР° (С‚РѕС‚ Р¶Рµ Р·Р°РєРѕРЅ РїРёСЃР°СЂСЏ: write С‚РѕР»СЊРєРѕ СЃ apply)."""
     import llm_router_api_adapter as ad
@@ -1600,6 +1612,11 @@ class Router(BaseHTTPRequestHandler):
             log("POST /api/self_test mode=%s" % mode)
             self._json(run_self_test(mode))
             return
+        if path == "/api/restart":
+            log("POST /api/restart")
+            self._json({"ok": True, "restart": True})
+            threading.Timer(0.5, _restart_router).start()
+            return
         if path == "/api/embeddings":
             try:
                 resp = _req(S["ollama_base"] + "/api/embeddings", body, timeout=60)
@@ -1641,7 +1658,16 @@ def main():
     if os.path.isfile(STOP_FILE):
         os.remove(STOP_FILE)
     bind_host = S.get("bind_host", "0.0.0.0")
-    srv = ThreadingHTTPServer((bind_host, PORT), Router)
+    srv = None
+    for _ in range(30):
+        try:
+            srv = ThreadingHTTPServer((bind_host, PORT), Router)
+            break
+        except OSError as exc:
+            log("bind %s:%d: %s" % (bind_host, PORT, exc))
+            time.sleep(1)
+    if srv is None:
+        return
     log("LLM_ROUTER LISTEN %s:%d default=%s providers=%s"
         % (bind_host, PORT, S.get("default_provider"), ",".join(S.get("providers") or {})))
     _auto_rotate_logs()

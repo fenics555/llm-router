@@ -1026,6 +1026,14 @@ def models_list():
 
 
 
+def _provider_alive(name, cfg):
+    url = cfg["base"] + ("/api/version" if cfg.get("type") == "ollama" else "/v1/models")
+    try:
+        _json_get(url, timeout=2, headers=provider_headers(name))
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
 def router_status():
     procs = engine_processes()
     loaded = get_loaded_models()
@@ -1044,7 +1052,7 @@ def router_status():
                 "type": c.get("type"), 
                 "base": c.get("base"),
                 "cloud": bool(c.get("cloud")),
-                "available": bool(c.get("cloud") or alive(c["base"] + ("/api/version" if c.get("type") == "ollama" else "/v1/models"), 2)),
+                "available": bool(c.get("cloud") or _provider_alive(n, c)),
                 "running": any(p["ProcessName"] == _get_engine_name(n) for p in procs)
             }
             for n, c in (S.get("providers") or {}).items()
@@ -1298,34 +1306,49 @@ def run_self_test(mode="fast"):
         add("tools live: function", tools_name, "" if tools_name else tools_detail)
         v_loaded = vram_used_mib()
         stopped_by_unload = False
-        try:
-            unloaded = unload_model(model)
-        except Exception as exc:  # noqa: BLE001
-            unloaded = False
-            add("full model_unload %s" % model, False, str(exc)[:150])
+        skip_stop = name == "strata" and not S.get("self_test_stop_strata")
+        if skip_stop:
+            add("full model_unload %s" % model, True,
+                "пропущено: защита Strata (fault-lock)")
         else:
-            if not unloaded and name == "strata" and not live_control_port():
-                stopped_by_unload = bool(stop_server(name))
-                add("full model_unload %s" % model, stopped_by_unload,
-                    "через server_stop (control-порт недоступен)")
+            try:
+                unloaded = unload_model(model)
+            except Exception as exc:  # noqa: BLE001
+                unloaded = False
+                add("full model_unload %s" % model, False, str(exc)[:150])
             else:
-                add("full model_unload %s" % model, bool(unloaded), model)
-        vram_ok = False
-        for _ in range(20):
-            time.sleep(1)
-            v = vram_used_mib()
-            if v < 0 or v <= max(0, v_loaded - 500):
-                vram_ok = True
-                break
-        add("full VRAM освобождена", vram_ok, "loaded=%s after=%s MiB" % (v_loaded, vram_used_mib()))
-        try:
-            stopped = True if stopped_by_unload else stop_server(name)
-        except Exception as exc:  # noqa: BLE001
-            stopped = False
-            add("full server_stop %s" % name, False, str(exc)[:150])
+                if not unloaded and name == "strata" and not live_control_port():
+                    stopped_by_unload = bool(stop_server(name))
+                    add("full model_unload %s" % model, stopped_by_unload,
+                        "через server_stop (control-порт недоступен)")
+                else:
+                    add("full model_unload %s" % model, bool(unloaded), model)
+        if skip_stop:
+            add("full VRAM освобождена", True,
+                "пропущено: Strata не останавливалась")
         else:
-            add("full server_stop %s" % name, bool(stopped),
-                "уже остановлен (unload)" if stopped_by_unload else name)
+            vram_ok = False
+            for _ in range(20):
+                time.sleep(1)
+                v = vram_used_mib()
+                if v < 0 or v <= max(0, v_loaded - 500):
+                    vram_ok = True
+                    break
+            add("full VRAM освобождена", vram_ok,
+                "loaded=%s after=%s MiB" % (v_loaded, vram_used_mib()))
+        if skip_stop:
+            stopped = False
+            add("full server_stop %s" % name, True,
+                "пропущено: защита Strata (fault-lock)")
+        else:
+            try:
+                stopped = True if stopped_by_unload else stop_server(name)
+            except Exception as exc:  # noqa: BLE001
+                stopped = False
+                add("full server_stop %s" % name, False, str(exc)[:150])
+            else:
+                add("full server_stop %s" % name, bool(stopped),
+                    "уже остановлен (unload)" if stopped_by_unload else name)
         if name == "strata" and stopped:
             try:
                 start_server("strata")

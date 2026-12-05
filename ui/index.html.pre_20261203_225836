@@ -1,0 +1,275 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Cache-Control" content="no-store">
+<title>llm_router — витрина дома (порт 11510)</title>
+<style>
+:root{
+  --bg:#1b1d21; --bg2:#202327; --panel:#252a30; --panel2:#2c3238; --line:#3a4149;
+  --text:#e6e9ed; --muted:#98a2ad; --accent:#3d8bfd; --accent2:#2f6fce;
+  --ok:#4ec9b0; --warn:#e2c08d; --err:#f48771; --radius:10px;
+  --font:"Segoe UI",system-ui,-apple-system,"Helvetica Neue",Arial,sans-serif;
+  --mono:"Cascadia Mono",Consolas,"Courier New",monospace;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:var(--bg);color:var(--text);font-family:var(--font);font-size:13.5px;line-height:1.45}
+button{font:inherit;color:inherit;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:7px 12px;cursor:pointer;transition:.15s}
+button:hover{background:#343b43;border-color:#4a545e}
+button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+button.primary:hover{background:var(--accent2)}
+button.busy{opacity:.55;cursor:wait}
+input,select,textarea{font:inherit;color:var(--text);background:var(--bg2);border:1px solid var(--line);border-radius:8px;padding:7px 10px;outline:none;width:100%}
+input:focus,select:focus,textarea:focus{border-color:var(--accent)}
+::-webkit-scrollbar{width:10px;height:10px}
+::-webkit-scrollbar-thumb{background:#3c444d;border-radius:6px}
+header{display:flex;align-items:center;gap:12px;padding:14px 18px;border-bottom:1px solid var(--line);background:var(--panel)}
+header h1{font-size:16px;font-weight:600}
+header .sub{color:var(--muted);font-size:12px}
+.chip{padding:3px 10px;border-radius:999px;background:var(--panel2);border:1px solid var(--line);font-size:12px}
+.chip.ok{color:var(--ok);border-color:var(--ok)}
+.chip.err{color:var(--err);border-color:var(--err)}
+main{display:grid;grid-template-columns:1fr 1fr;gap:14px;padding:14px 18px}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:14px}
+.panel h2{font-size:14px;font-weight:600;margin-bottom:10px;color:var(--muted);text-transform:uppercase;letter-spacing:.5px}
+.gauge{margin-bottom:10px}
+.gauges{display:grid;grid-template-columns:1fr;gap:8px 14px;margin-bottom:10px}
+.gauges .gauge{margin-bottom:0}
+.gauge .lbl{display:flex;justify-content:space-between;gap:8px;font-size:12.5px;margin-bottom:4px}
+.gauge .lbl span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.gauge .lbl b{font-family:var(--mono);white-space:nowrap}
+.bar{height:10px;border-radius:6px;background:var(--bg2);overflow:hidden}
+.bar i{display:block;height:100%;background:var(--accent);border-radius:6px;transition:width .4s}
+.bar i.hot{background:var(--err)}
+.bar i.warm{background:var(--warn)}
+table{width:100%;border-collapse:collapse;font-size:12.5px}
+td,th{padding:5px 7px;border-bottom:1px solid var(--line);text-align:left}
+th{color:var(--muted);font-weight:500}
+.pcard{background:var(--bg2);border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin-bottom:8px;display:flex;justify-content:space-between;align-items:center;gap:8px}
+.pcard .dot{width:9px;height:9px;border-radius:50%;flex:none}
+.pcard .dot.on{background:var(--ok)}
+.pcard .dot.off{background:var(--err)}
+.pcard .meta{font-size:12px;color:var(--muted);min-width:0;overflow-wrap:break-word}
+.pcard .top{display:flex;align-items:center;gap:8px}
+.pcard .btn-control{font-size:11px;padding:3px 6px}
+.badge-in-mem{background:var(--ok);color:#000;font-size:10px;padding:1px 4px;border-radius:4px;margin-left:4px;font-weight:bold}
+.mlist{max-height:240px;overflow:auto}
+.mrow{display:flex;justify-content:space-between;align-items:center;padding:6px 8px;border-bottom:1px solid var(--line);font-family:var(--mono);font-size:12.5px}
+.form{display:grid;grid-template-columns:1fr 1fr auto;gap:8px;align-items:center;margin-bottom:10px}
+.form>*{min-width:0}
+.provform{grid-template-columns:repeat(2,minmax(0,1fr))}
+.provform>*{min-width:0}
+.provform .wide{grid-column:1/-1}
+#logfeed{font-family:var(--mono);font-size:12px;max-height:260px;overflow:auto;background:var(--bg2);border:1px solid var(--line);border-radius:8px;padding:10px}
+#logfeed div{white-space:pre-wrap;padding:2px 0}
+#logfeed div.err{color:var(--err)}
+.msg{margin-top:8px;font-size:12.5px;color:var(--muted);font-family:var(--mono)}
+.rowbtns{display:flex;gap:8px;flex-wrap:wrap}
+footer{padding:10px 18px;color:var(--muted);font-size:12px;border-top:1px solid var(--line)}
+@media(max-width:900px){main{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<header>
+ <h1>llm_router — витрина дома</h1>
+ <span class="sub">порт 11510</span>
+ <span id="st-chip" class="chip">статус: …</span>
+ <span id="rt-chip" class="chip">память: …</span>
+</header>
+<main>
+ <section class="panel">
+  <h2>Железо — автообновление каждые 4 с</h2>
+  <div class="gauges">
+   <div class="gauge"><div class="lbl"><span>CPU (Ultra 9 285K)</span><b id="cpuval">—</b></div><div class="bar"><i id="cpubar" style="width:0"></i></div></div>
+   <div class="gauge"><div class="lbl"><span>GPU <span id="gpuname">—</span></span><b id="gpuval">—</b></div><div class="bar"><i id="gpubar" style="width:0"></i></div></div>
+   <div class="gauge"><div class="lbl"><span>VRAM</span><b id="vramv">—</b></div><div class="bar"><i id="vrambar" style="width:0"></i></div></div>
+   <div class="gauge"><div class="lbl"><span>RAM</span><b id="ramv">—</b></div><div class="bar"><i id="rambar" style="width:0"></i></div></div>
+  </div>
+  <table id="engines"><tr><th>Движок</th><th>PriorityClass</th></tr></table>
+  <div class="msg" id="hwmisc"></div>
+ </section>
+ <section class="panel">
+  <h2>Провайдеры</h2>
+    <div class="form provform">
+     <input id="pname" placeholder="имя провайдера">
+     <select id="ptype"><option>openai</option><option>ollama</option></select>
+     <input id="pbase" class="wide" placeholder="базовый URL (напр. http://127.0.0.1:11510)">
+     <input id="pkey" class="wide" placeholder="API-ключ">
+     <button id="pprobe" class="primary wide">Опросить и подтянуть модели</button>
+    </div>
+   <div id="providers"></div>
+   <div class="mlist" id="pmodels"></div>
+   <div class="rowbtns"><button id="padd" class="primary">Добавить выбранные</button></div>
+   <div class="msg" id="pmsg"></div>
+ </section>
+ <section class="panel">
+  <h2>Модели — активация (Mutual Exclusion)</h2>
+  <div class="mlist" id="models"></div>
+  <div class="rowbtns">
+   <button id="mem-strata" class="primary">Освободить VRAM (Strata)</button>
+   <button id="mem-ollama" class="primary">Освободить RAM (Ollama)</button>
+  </div>
+  <div class="msg" id="memmsg"></div>
+ </section>
+ <section class="panel">
+  <h2>Маршруты model_routing</h2>
+  <div class="form">
+   <input id="rmodel" placeholder="модель (например strata:qwen3.8-flash-next-iq2_xs)">
+   <select id="rprov"></select>
+   <button id="radd" class="primary">Добавить/править</button>
+   <button id="rdel">Удалить маршрут</button>
+  </div>
+  <table id="routes"><tr><th>Модель</th><th>Провайдер</th></tr></table>
+  <div class="msg" id="routemsg"></div>
+ </section>
+ <section class="panel">
+  <h2>Мини-чат / ping — замер tok/s</h2>
+  <div class="form">
+   <select id="cprov"></select>
+   <textarea id="cprompt" rows="2" placeholder="ping — микро-запрос без загрузки модели в VRAM">ping</textarea>
+   <button id="csend" class="primary">Отправить</button>
+  </div>
+  <div class="msg" id="chatres"></div>
+ </section>
+ <section class="panel">
+  <h2>Живые логи роутера</h2>
+  <div class="form">
+   <select id="lfilter">
+    <option value="">Все строки</option>
+    <option value="error">Только ошибки</option>
+   </select>
+   <select id="llines"><option>50</option><option>100</option><option>200</option></select>
+   <button id="lrefresh">Обновить</button>
+  </div>
+  <div id="logfeed"></div>
+ </section>
+</main>
+<footer>llm_router V1.0 · ui\index.html · Refresh 4 с · law — .clinerules</footer>
+<script>
+const $=(id)=>document.getElementById(id);
+const esc=(s)=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+async function getJ(u){const r=await fetch(u);return r.json();}
+async function cmd(o){const r=await fetch('/ui/cmd',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(o)});return r.json();}
+function fmtSwitch(r){return r.ok?('default='+r.default+' · бэкап '+(r.backup||'—')):(r.error||'ошибка');}
+function fmtFree(r){return r.ok?((r.action||'memory_free')+' → VRAM '+(r.vram_used_mib||'—')+' MiB'):(r.error||'ошибка');}
+async function cmdWait(o,msgEl,btn,f){const res=await cmd(o);if(res.async){msgEl.textContent='Выполняется… '+(res.task||'');let q=res;for(let i=0;i<80&&q.status!=='done';i++){await new Promise(s=>setTimeout(s,3000));q=await cmd({cmd:'cmd_status',task:res.task});}msgEl.textContent=f(q.result||{});}else{msgEl.textContent=f(res);}if(btn)btn.classList.remove('busy');}
+function setBar(barId,valId,val,max,txt){const b=$(barId),v=$(valId);const p=max>0?Math.min(100,val/max*100):0;b.style.width=p+'%';b.className=p>90?'hot':(p>70?'warm':'');v.textContent=txt;}
+let provNames=[],health={};
+async function refreshHw(){
+ const h=await getJ('/ui/hw');if(!h.ok)return;
+ const deg=(v)=>(v===null||v===undefined)?'—':(v+' °C');
+ const best=(h.adapters||[]).slice().sort((a,b)=>(b.vram_total_mib||0)-(a.vram_total_mib||0))[0]||{};
+ const used=h.vram_used_mib;
+ const vtot=h.vram_total_mib||best.vram_total_mib||16384;
+ setBar('vrambar','vramv',used<0?0:(used||0),vtot,used===null||used<0?'—':(used+' / '+vtot+' MiB'));
+ const ram=h.ram||{};
+ const rused=(ram.total_mb>0&&ram.avail_mb>=0)?(ram.total_mb-ram.avail_mb):0;
+ setBar('rambar','ramv',ram.load_pct<0?0:(ram.load_pct||0),100,ram.total_mb>0?(rused+' / '+ram.total_mb+' МБ'):'—');
+ const cp=h.cpu_pct;
+ setBar('cpubar','cpuval',cp<0?0:(cp||0),100,cp===null||cp<0?'—':(cp+' % · '+deg(h.temp_cpu_c)));
+ const gp=best.pct!=null?best.pct:h.gpu_pct;
+ const gt=best.temp_c!=null?best.temp_c:h.temp_gpu_c;
+ $('gpuname').textContent=best.name||'GPU';
+ setBar('gpubar','gpuval',gp<0?0:(gp||0),100,gp===null||gp<0?'—':(gp+' % · '+deg(gt)));
+ const eng=$('engines');eng.innerHTML='<tr><th>Движок</th><th>PriorityClass</th></tr>';
+ (h.processes||[]).forEach(p=>{const tr=eng.insertRow(-1);tr.insertCell(0).textContent=p.ProcessName||p.process||'?';tr.insertCell(1).textContent=p.Priority||p.priority||'—';});
+ $('hwmisc').textContent='control-порт Strata: '+(h.control_port||'нет живого');
+ const rt=$('rt-chip');rt.textContent='память: '+(used===null||used<0?'?':used+' MiB VRAM');rt.className='chip '+((used===null||used<0)?'':(used<2000?'ok':'err'));
+}
+async function refreshStatus() {
+  const s = await getJ('/gateway/status');
+  const c = $('st-chip'); c.textContent = 'статус: ' + (s.program || '?') + ' def=' + (s.default || '?');
+  c.className = 'chip ok';
+  const box = $('providers'); box.innerHTML = '';
+  (s.providers || []).forEach(p => {
+    const d = document.createElement('div'); d.className = 'pcard';
+    const ht = health[p.name] || {};
+    const running = p.running;
+    const colorClass = running ? 'on' : 'off';
+    const btnText = running ? 'Остановить' : 'Запустить';
+    const btnAction = running ? 'server_stop' : 'server_start';
+    
+    d.innerHTML = `
+      <div class="top">
+        <span class="dot ${colorClass}"></span>
+        <b style="flex:1">${esc(p.name)}</b>
+        <button class="btn-control" data-provider="${p.name}" data-action="${btnAction}">${btnText}</button>
+      </div>
+      <div class="meta">${esc(p.type || '')} · ${esc(p.base || 'cloud')}</div>
+      <div class="meta">${ht.latency_ms !== undefined ? ('латентность ' + ht.latency_ms + ' мс · ключ ' + (ht.key_ok ? 'ok' : 'нет')) : '—'}</div>
+    `;
+    box.appendChild(d);
+  });
+  box.querySelectorAll('.btn-control').forEach(btn => {
+    btn.onclick = async (e) => {
+      const target = e.target;
+      const provider = target.dataset.provider;
+      const action = target.dataset.action;
+      target.classList.add('busy');
+      await cmdWait({cmd: 'server_control', provider, action, apply: true}, $('memmsg'), target, (res) => res.ok ? (action + ' OK') : (res.error || 'ошибка'));
+    };
+  });
+  provNames = (s.providers || []).map(p => p.name);
+  fillSelect('rprov', provNames, s.default); fillSelect('cprov', provNames, s.default);
+}
+async function refreshHealth(){health=(await cmd({cmd:'health_check'})).health||{};}
+async function refreshModels() {
+  const r = await cmd({cmd: 'models_list'});
+  const s = await getJ('/gateway/status');
+  const loaded = s.loaded_models || [];
+  const box = $('models'); box.innerHTML = '';
+  (r.models || []).forEach(m => {
+    const row = document.createElement('div'); row.className = 'mrow';
+    const isLoaded = loaded.includes(m.name || m);
+    
+    const span = document.createElement('span');
+    span.innerHTML = esc(m.name || m) + ' <span class="meta">' + esc(m.provider || '') + '</span>' + (isLoaded ? '<span class="badge-in-mem">В памяти</span>' : '');
+    row.appendChild(span);
+    
+    const b = document.createElement('button');
+    if (isLoaded) {
+      b.textContent = 'Выгрузить';
+      b.onclick = async () => {
+        b.classList.add('busy');
+        const provider = m.provider || String(m.name || '').split(':')[0];
+        await cmdWait({cmd: 'model_unload', model: m.name || m, provider, apply: true}, $('memmsg'), b, (res) => res.ok ? 'Выгружено' : (res.error || 'ошибка'));
+      };
+    } else {
+      b.textContent = 'Загрузить';
+      b.onclick = async () => {
+        b.classList.add('busy');
+        await cmdWait({cmd: 'model_switch', provider: m.provider || String(m.name || '').split(':')[0], model: m.name || m, apply: true}, $('memmsg'), b, fmtSwitch);
+      };
+    }
+    row.appendChild(b);
+    box.appendChild(row);
+  });
+}async function refreshRoutes(){
+ const r=await cmd({cmd:'settings_get'});const t=$('routes');t.innerHTML='<tr><th>Модель</th><th>Провайдер</th></tr>';
+ const rout=(r.settings&&r.settings.model_routing)||{};
+ Object.keys(rout).forEach(m=>{const tr=t.insertRow(-1);tr.insertCell(0).textContent=m;tr.insertCell(1).textContent=rout[m];});
+}
+async function refreshLog(){
+ const n=$('llines').value,f=$('lfilter').value;
+ const r=await getJ('/ui/logs?lines='+n+(f?('&filter='+encodeURIComponent(f)):''));
+ const box=$('logfeed');box.innerHTML='';
+ (r.log||[]).forEach(l=>{const d=document.createElement('div');if(/error|отказ|crash/i.test(l))d.className='err';d.textContent=l;box.appendChild(d);});
+ box.scrollTop=box.scrollHeight;
+}
+async function memFree(target,btn){btn.classList.add('busy');await cmdWait({cmd:'memory_free',target,apply:true},$('memmsg'),btn,fmtFree);}
+$('mem-strata').onclick=e=>memFree('strata',e.target);
+$('mem-ollama').onclick=e=>memFree('ollama',e.target);
+$('radd').onclick=async()=>{const res=await cmd({cmd:'route_add',model:$('rmodel').value,provider:$('rprov').value,apply:true});$('routemsg').textContent=res.ok?'маршрут сохранён':(res.error||'ошибка');refreshRoutes();};
+$('rdel').onclick=async()=>{const res=await cmd({cmd:'route_delete',model:$('rmodel').value,apply:true});$('routemsg').textContent=res.ok?'маршрут удалён':(res.error||'ошибка');refreshRoutes();};
+$('csend').onclick=async()=>{const b=$('csend');b.classList.add('busy');const res=await cmd({cmd:'probe_chat',provider:$('cprov').value,model:'ping',apply:true});b.classList.remove('busy');$('chatres').textContent=res.ok?(res.provider+' · '+res.toks+' ток. за '+res.seconds+' с = '+res.tok_per_s+' tok/s'):(res.error||'ошибка');};
+let lastProbe=null;
+$('pprobe').onclick=async()=>{const b=$('pprobe');b.classList.add('busy');const res=await cmd({cmd:'probe_models',base:$('pbase').value,type:$('ptype').value,key:$('pkey').value});b.classList.remove('busy');if(!res.ok){$('pmsg').textContent='probe_models: '+(res.error||'ошибка');return;}lastProbe={name:$('pname').value,type:res.type,base:res.base,key:$('pkey').value};const box=$('pmodels');box.innerHTML='<div class="meta">'+esc(res.url)+' · моделей: '+(res.models||[]).length+'</div>';(res.models||[]).forEach(m=>{const row=document.createElement('div');row.className='mrow';const cb=document.createElement('input');cb.type='checkbox';cb.checked=true;cb.value=m;cb.style.width='auto';row.appendChild(cb);const sp=document.createElement('span');sp.textContent=m;sp.style.flex='1';row.appendChild(sp);box.appendChild(row);});$('pmsg').textContent='опрос '+res.url+': '+(res.models||[]).length+' моделей';};
+$('padd').onclick=async()=>{if(!lastProbe){$('pmsg').textContent='сначала опросите модели';return;}const b=$('padd');b.classList.add('busy');const sel=[...$('pmodels').querySelectorAll('input[type=checkbox]')].filter(c=>c.checked).map(c=>c.value);const res=await cmd({cmd:'provider_add',name:lastProbe.name,type:lastProbe.type,base:lastProbe.base,key:lastProbe.key,apply:true});if(!res.ok){b.classList.remove('busy');$('pmsg').textContent='provider_add: '+(res.error||'ошибка');return;}let okn=0,errs=[];for(const m of sel){const r=await cmd({cmd:'route_add',model:m,provider:lastProbe.name,apply:true});if(r.ok)okn++;else errs.push(m+': '+(r.error||'ошибка'));}b.classList.remove('busy');$('pmsg').textContent='provider_add ok · маршрутов добавлено '+okn+(errs.length?(' · '+errs.join('; ')):'');refreshStatus();refreshRoutes();};
+$('lrefresh').onclick=refreshLog;
+function fillSelect(id,vals,def){const s=$(id);s.innerHTML='';vals.forEach(v=>{const o=document.createElement('option');o.value=v;o.textContent=v;if(v===def)o.selected=true;s.appendChild(o);});}
+setInterval(refreshHw,4000);setInterval(refreshStatus,4000);setInterval(refreshHealth,15000);setInterval(refreshLog,5000);setInterval(refreshModels,15000);setInterval(refreshRoutes,15000);
+refreshHw();refreshStatus();refreshHealth();refreshModels();refreshRoutes();refreshLog();
+</script>
+</body>
+</html>

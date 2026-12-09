@@ -13,14 +13,15 @@ GitHub: `github.com/fenics555/llm-router` (приватный). В контур�
 
 - **Каркас:** `llm_router_api.py` — транспорт `in|out`, поток, реестр команд, `schema`, ротор `out`
   (keep_out=200), `_purge_stale_in(600)`, турбо-poll 0.02 (закон писаря — чистит каркас сам).
-- **Адаптер:** `llm_router_api_adapter.py` — 22 команды + `schema` (полный справочник ниже).
-- **Вход:** `llm_router_api.bat` (батник-сервер, окна нет).
+- **Адаптер:** `llm_router_api_adapter.py` — команды + `schema` (полный справочник ниже).
+- **Один процесс:** файловый транспорт `api\in|out` поднимается фоновым потоком прямо в `main()`
+  (`build_api().start()`); отдельный `llm_router_api.bat` не нужен (оставлен как опция).
 - **Самодиагностика (`self_test`, 03.12.2026):** `fast` — сухой чек-лист за ~2 с без VRAM (порт `11510`,
   HTTP-ручки `/gateway/status`, `/v1/models`, `/api/tags`, `/ui/hw`, датчики CPU/GPU/VRAM/RAM, бинарники и пути
   всех провайдеров, свежий ключ Strata по `mtime`, лог-каталог, ротор `api\in|out`); `full` — живой тест
   (`apply:true`): подъём и ожидание каждого не-облачного провайдера + VRAM. HTTP-ручка: `GET /api/self_test?mode=fast`
-  (или `POST /api/self_test {"mode":"full","apply":true}`). В витрине `11510` — панель «Самодиагностика» с чек-листом
-  зелёных/красных.
+   (или `POST /api/self_test {"mode":"full","apply":true}`). В витрине `11510` — панель «Самодиагностика» с чек-листом
+   зелёных/красных. Облачные провайдеры и провайдеры с `enabled:false` красный не дают (учитываются как cloud/disabled).
 - **Витрина управляет железом:** у каждого провайдера (Ollama/llama.cpp/Strata) — индикатор красный/зелёный и кнопка
   «Запустить/Остановить» (`server_control`); у каждой модели — «Загрузить/Выгрузить» (`model_switch`/`model_unload`).
 - **Безопасность:** read свободно; write — только с флагом `"apply": true`; настройки — только
@@ -43,7 +44,7 @@ GitHub: `github.com/fenics555/llm-router` (приватный). В контур�
         │  Ollama-API (/api/chat, /api/generate, /api/tags, /api/embeddings)
         │  OpenAI-API (/v1/chat/completions, /v1/models)
         ▼
-   llm_router :11510  ── файловый API api\in|out (23 команды)
+   llm_router :11510  ── файловый API api\in|out (в том же процессе роутера)
         │ маршрут: префикс "provider:model" → таблица model_routing → default_provider
         ▼
    ┌────────────┬────────────┬────────────┬────────────┐
@@ -57,7 +58,7 @@ GitHub: `github.com/fenics555/llm-router` (приватный). В контур�
 ## ВОЗМОЖНОСТИ
 | Что | Как |
 |---|---|
-| Менеджер памяти (Mutual Exclusion, 64 ГБ RAM + 16 ГБ VRAM) | Запрос к Strata: выгрузка Ollama (`keep_alive=0`, сверка `/api/ps`) → загрузка Strata; запрос к Ollama/llama.cpp: гашение Strata (`engine/stop`, при VRAM>4 ГБ за 6 с — kill процесса движка, UI/control не трогать) |
+| Менеджер памяти (Mutual Exclusion, 64 ГБ RAM + 16 ГБ VRAM) | Запрос к Strata: выгрузка Ollama (`keep_alive=0`, сверка `/api/ps`) → загрузка Strata; запрос к Ollama/llama.cpp: каскад гашения Strata — штатный `POST /unload` (fallback `/v1/unload`) на модельный сервер из `native-instances\*.json` → control-хост `live_control_port()` (`engine/stop`/native unload) → при зависании адресный `kill` процессов движка strata по PID |
 | Авточтение ключа Strata | из свежего `native-instances\*.json`, синхронизация `apiKey` в `kilo.jsonc` |
 | Автоприоритет | `BelowNormal` через `strata_low_prio.ps1` после загрузки Strata |
 | Динамический реестр провайдеров | `settings\settings.json` (Ollama, Strata, llama.cpp, облачные OpenAI-совместимые), новый провайдер = одна строка |
@@ -68,7 +69,7 @@ GitHub: `github.com/fenics555/llm-router` (приватный). В контур�
 ## БЫСТРЫЙ СТАРТ
 1. `copy settings.example.json settings\settings.json` (фактический `settings.json` в git не идёт).
 2. `python -X utf8 llm_router.py` → слушает 11510. Стоп: файл `ROUTER_STOP` рядом.
-3. Файловый API: `llm_router_api.bat`.
+3. Файловый API `api\in|out` поднимается сам в процессе роутера (отдельный `llm_router_api.bat` — необязателен).
 4. Клиенты: `llm_url = http://127.0.0.1:11510` (CreoAgent: настройка `llm_url`, фолбэк на 11434 при недоступности роутера).
 
 ## HTTP-ПРИМЕРЫ

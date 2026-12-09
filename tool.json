@@ -18,5 +18,5 @@
   "settings": "settings\\settings.json",
   "deps": [],
   "approval": false,
-  "api": {"in": "api\\in\\*.json", "out": "api\\out\\*.json", "journal": "api\\out\\_api_journal.log", "commands": ["schema", "status", "models_list", "log_list", "log_tail", "log_clean", "settings_get", "settings_set", "provider_add", "provider_edit", "provider_delete", "provider_toggle", "model_switch", "route_add", "route_edit", "route_delete", "config_backup", "config_restore", "health_check", "hw_stats", "probe_chat", "memory_free", "stats_get"]}
+  "api": {"in": "api\\in\\*.json", "out": "api\\out\\*.json", "journal": "api\\out\\_api_journal.log", "commands": ["schema", "status", "models_list", "log_list", "log_tail", "log_clean", "settings_get", "settings_set", "provider_add", "provider_edit", "provider_delete", "provider_toggle", "model_switch", "route_add", "route_edit", "route_delete", "config_backup", "config_restore", "health_check", "hw_stats", "probe_chat", "memory_free", "stats_get", "self_test", "economy"]}
 }

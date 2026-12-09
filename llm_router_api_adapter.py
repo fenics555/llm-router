@@ -343,6 +343,10 @@ def h_log_clean(cmd):
 def h_stats_get(cmd):
     return {"ok": True, "stats": engine.read_stats()}
 
+def h_economy(cmd):
+    """Экономика провайдера за период (day/week/month/year): затраты/баланс или экономия."""
+    return engine.economy_view(str(cmd.get("provider") or ""), str(cmd.get("period") or "week"))
+
 def h_model_unload(cmd):
     model = str(cmd.get("model") or "")
     if not model:
@@ -370,6 +374,7 @@ def build_api():
     api.register("hw_stats", h_hw_stats, read=True)
     api.register("probe_models", h_probe_models, read=True)
     api.register("stats_get", h_stats_get, read=True)
+    api.register("economy", h_economy, read=True)
     api.register("self_test", h_self_test, read=True)
     api.register("provider_add", h_provider_add, read=False)
     api.register("provider_edit", h_provider_edit, read=False)

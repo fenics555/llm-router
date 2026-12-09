@@ -76,8 +76,7 @@ footer{padding:10px 18px;color:var(--muted);font-size:12px;border-top:1px solid 
  <span class="sub">порт 11510</span>
  <span id="st-chip" class="chip">статус: …</span>
  <span id="rt-chip" class="chip">память: …</span>
- <button id="st-top" class="primary">Самодиагностика</button>
- <button id="rt-restart">Перезагрузить роутер</button>
+  <button id="rt-restart">Перезагрузить роутер</button>
 </header>
 <main>
  <section class="panel">
@@ -102,7 +101,7 @@ footer{padding:10px 18px;color:var(--muted);font-size:12px;border-top:1px solid 
  <section class="panel">
   <h2>Провайдеры</h2>
     <div class="form provform">
-     <input id="pname" placeholder="имя провайдера">
+     <input id="pname" list="provnames" placeholder="имя провайдера (выбрать или новое)">
      <select id="ptype"><option>openai</option><option>ollama</option></select>
      <input id="pbase" class="wide" placeholder="базовый URL (напр. http://127.0.0.1:11510)">
      <input id="pkey" class="wide" placeholder="API-ключ">
@@ -125,7 +124,7 @@ footer{padding:10px 18px;color:var(--muted);font-size:12px;border-top:1px solid 
  <section class="panel">
   <h2>Маршруты model_routing</h2>
   <div class="form">
-   <input id="rmodel" placeholder="модель (например strata:qwen3.8-flash-next-iq2_xs)">
+   <input id="rmodel" list="modelnames" placeholder="модель (выбрать или ввести)">
    <select id="rprov"></select>
    <button id="radd" class="primary">Добавить/править</button>
    <button id="rdel">Удалить маршрут</button>
@@ -137,10 +136,28 @@ footer{padding:10px 18px;color:var(--muted);font-size:12px;border-top:1px solid 
   <h2>Мини-чат / ping — замер tok/s</h2>
   <div class="form">
    <select id="cprov"></select>
+   <select id="cmodel"></select>
+  </div>
+  <div class="form">
    <textarea id="cprompt" rows="2" placeholder="ping — микро-запрос без загрузки модели в VRAM">ping</textarea>
    <button id="csend" class="primary">Отправить</button>
   </div>
   <div class="msg" id="chatres"></div>
+ </section>
+ <section class="panel">
+  <h2>Кошелёк и экономия дома</h2>
+  <div class="form">
+   <select id="eco-prov"></select>
+   <select id="eco-period">
+    <option value="day">за сутки</option>
+    <option value="week" selected>за неделю</option>
+    <option value="month">за месяц</option>
+    <option value="year">за год</option>
+   </select>
+   <button id="eco-refresh">Обновить</button>
+  </div>
+  <div class="mlist" id="eco"></div>
+  <div class="msg" id="ecomsg"></div>
  </section>
  <section class="panel">
   <h2>Живые логи роутера</h2>
@@ -155,6 +172,8 @@ footer{padding:10px 18px;color:var(--muted);font-size:12px;border-top:1px solid 
   <div id="logfeed"></div>
  </section>
 </main>
+<datalist id="provnames"></datalist>
+<datalist id="modelnames"></datalist>
 <footer>llm_router V1.0 · ui\index.html · Refresh 4 с · law — .clinerules</footer>
 <script>
 const $=(id)=>document.getElementById(id);
@@ -165,7 +184,7 @@ function fmtSwitch(r){return r.ok?('default='+r.default+' · бэкап '+(r.bac
 function fmtFree(r){return r.ok?((r.action||'memory_free')+' → VRAM '+(r.vram_used_mib||'—')+' MiB'):(r.error||'ошибка');}
 async function cmdWait(o,msgEl,btn,f){const res=await cmd(o);if(res.async){msgEl.textContent='Выполняется… '+(res.task||'');let q=res;for(let i=0;i<80&&q.status!=='done';i++){await new Promise(s=>setTimeout(s,3000));q=await cmd({cmd:'cmd_status',task:res.task});}msgEl.textContent=f(q.result||{});}else{msgEl.textContent=f(res);}if(btn)btn.classList.remove('busy');}
 function setBar(barId,valId,val,max,txt){const b=$(barId),v=$(valId);const p=max>0?Math.min(100,val/max*100):0;b.style.width=p+'%';b.className=p>90?'hot':(p>70?'warm':'');v.textContent=txt;}
-let provNames=[],health={};
+let provNames=[],health={},allModels=[];
 async function refreshHw(){
  const h=await getJ('/ui/hw');if(!h.ok)return;
  const deg=(v)=>(v===null||v===undefined)?'—':(v+' °C');
@@ -184,7 +203,7 @@ async function refreshHw(){
  setBar('gpubar','gpuval',gp<0?0:(gp||0),100,gp===null||gp<0?'—':(gp+' % · '+deg(gt)));
  const eng=$('engines');eng.innerHTML='<tr><th>Движок</th><th>PriorityClass</th></tr>';
  (h.processes||[]).forEach(p=>{const tr=eng.insertRow(-1);tr.insertCell(0).textContent=p.ProcessName||p.process||'?';tr.insertCell(1).textContent=p.Priority||p.priority||'—';});
- $('hwmisc').textContent='control-порт Strata: '+(h.control_port||'нет живого');
+ $('hwmisc').textContent=(function(){var ss=h.strata_server||{};var ctl='control-порт: '+(h.control_port||'нет');var srv='модельный сервер: '+(ss.port?((ss.host||'127.0.0.1')+':'+ss.port+(ss.alive?' - живой':' - нет')):'—');return ctl+' · '+srv;})();
  const rt=$('rt-chip');rt.textContent='память: '+(used===null||used<0?'?':used+' MiB VRAM');rt.className='chip '+((used===null||used<0)?'':(used<2000?'ok':'err'));
 }
 async function refreshStatus() {
@@ -221,13 +240,18 @@ async function refreshStatus() {
     };
   });
   provNames = (s.providers || []).map(p => p.name);
+  fillList('provnames', provNames);
   fillSelect('rprov', provNames, s.default); fillSelect('cprov', provNames, s.default);
+  refreshChatModels();
 }
 async function refreshHealth(){health=(await cmd({cmd:'health_check'})).health||{};}
 async function refreshModels() {
   const r = await cmd({cmd: 'models_list'});
   const s = await getJ('/gateway/status');
   const loaded = s.loaded_models || [];
+  allModels = (r.models || []);
+  fillList('modelnames', allModels.map(x => x.name));
+  refreshChatModels();
   const box = $('models'); box.innerHTML = '';
   (r.models || []).forEach(m => {
     const row = document.createElement('div'); row.className = 'mrow';
@@ -245,6 +269,10 @@ async function refreshModels() {
         const provider = m.provider || String(m.name || '').split(':')[0];
         await cmdWait({cmd: 'model_unload', model: m.name || m, provider, apply: true}, $('memmsg'), b, (res) => res.ok ? 'Выгружено' : (res.error || 'ошибка'));
       };
+    } else if (m.cloud) {
+      b.textContent = 'облако';
+      b.disabled = true;
+      b.title = 'Облачная модель — загрузка в память не требуется';
     } else {
       b.textContent = 'Загрузить';
       b.onclick = async () => {
@@ -272,11 +300,29 @@ $('mem-strata').onclick=e=>memFree('strata',e.target);
 $('mem-ollama').onclick=e=>memFree('ollama',e.target);
 $('radd').onclick=async()=>{const res=await cmd({cmd:'route_add',model:$('rmodel').value,provider:$('rprov').value,apply:true});$('routemsg').textContent=res.ok?'маршрут сохранён':(res.error||'ошибка');refreshRoutes();};
 $('rdel').onclick=async()=>{const res=await cmd({cmd:'route_delete',model:$('rmodel').value,apply:true});$('routemsg').textContent=res.ok?'маршрут удалён':(res.error||'ошибка');refreshRoutes();};
-$('csend').onclick=async()=>{const b=$('csend');b.classList.add('busy');const res=await cmd({cmd:'probe_chat',provider:$('cprov').value,model:'ping',apply:true});b.classList.remove('busy');$('chatres').textContent=res.ok?(res.provider+' · '+res.toks+' ток. за '+res.seconds+' с = '+res.tok_per_s+' tok/s'):(res.error||'ошибка');};
+$('csend').onclick=async()=>{const b=$('csend');b.classList.add('busy');const pv=$('cprov').value;let md=$('cmodel').value||'ping';if(md.startsWith(pv+':'))md=md.slice(pv.length+1);const res=await cmd({cmd:'probe_chat',provider:pv,model:md,apply:true});b.classList.remove('busy');$('chatres').textContent=res.ok?(res.provider+' · '+res.model+' · '+res.toks+' ток. за '+res.seconds+' с = '+res.tok_per_s+' tok/s'):(res.error||'ошибка');};
 let lastProbe=null;
 $('pprobe').onclick=async()=>{const b=$('pprobe');b.classList.add('busy');const res=await cmd({cmd:'probe_models',base:$('pbase').value,type:$('ptype').value,key:$('pkey').value});b.classList.remove('busy');if(!res.ok){$('pmsg').textContent='probe_models: '+(res.error||'ошибка');return;}lastProbe={name:$('pname').value,type:res.type,base:res.base,key:$('pkey').value};const box=$('pmodels');box.innerHTML='<div class="meta">'+esc(res.url)+' · моделей: '+(res.models||[]).length+'</div>';(res.models||[]).forEach(m=>{const row=document.createElement('div');row.className='mrow';const cb=document.createElement('input');cb.type='checkbox';cb.checked=true;cb.value=m;cb.style.width='auto';row.appendChild(cb);const sp=document.createElement('span');sp.textContent=m;sp.style.flex='1';row.appendChild(sp);box.appendChild(row);});$('pmsg').textContent='опрос '+res.url+': '+(res.models||[]).length+' моделей';};
 $('padd').onclick=async()=>{if(!lastProbe){$('pmsg').textContent='сначала опросите модели';return;}const b=$('padd');b.classList.add('busy');const sel=[...$('pmodels').querySelectorAll('input[type=checkbox]')].filter(c=>c.checked).map(c=>c.value);const res=await cmd({cmd:'provider_add',name:lastProbe.name,type:lastProbe.type,base:lastProbe.base,key:lastProbe.key,apply:true});if(!res.ok){b.classList.remove('busy');$('pmsg').textContent='provider_add: '+(res.error||'ошибка');return;}let okn=0,errs=[];for(const m of sel){const r=await cmd({cmd:'route_add',model:m,provider:lastProbe.name,apply:true});if(r.ok)okn++;else errs.push(m+': '+(r.error||'ошибка'));}b.classList.remove('busy');$('pmsg').textContent='provider_add ok · маршрутов добавлено '+okn+(errs.length?(' · '+errs.join('; ')):'');refreshStatus();refreshRoutes();};
 $('lrefresh').onclick=refreshLog;
+async function refreshEconomy(){
+ const prov=$('eco-prov').value||'';
+ const period=$('eco-period').value||'week';
+ const r=await cmd({cmd:'economy',provider:prov,period:period});
+ if(!r.ok){$('eco').textContent=r.error||'ошибка';return;}
+ if((r.providers||[]).length && $('eco-prov').options.length!==r.providers.length){fillSelect('eco-prov',r.providers,r.provider);}
+ const num=(x,n)=>(Number(x)||0).toFixed(n);
+ const T=r.totals||{};const tct=T.cloud_tokens||{};const tlt=T.local_tokens||{};const t=r.tokens||{};
+ const bal=(T.cloud_balance_rub==null)?'—':(num(T.cloud_balance_rub,2)+' ₽');
+ $('eco').innerHTML=
+  '<div class="mrow"><span>Облако: потрачено (все)</span><b>'+num(T.cloud_cost_rub,2)+' ₽</b></div>'+
+  '<div class="mrow"><span>Облако: баланс</span><b>'+bal+'</b></div>'+
+  '<div class="mrow"><span>Локально: сэкономлено (все)</span><b>'+num(T.local_saved_rub,2)+' ₽</b></div>'+
+  '<div class="mrow"><span>Токены in/out (облако · локалка)</span><b>'+((tct.prompt||0)+'/'+(tct.completion||0))+' · '+((tlt.prompt||0)+'/'+(tlt.completion||0))+'</b></div>'+
+  '<div class="meta">выбран '+esc(r.provider)+' · '+(r.cloud?('потрачено '+num(r.cost_rub,2)+' ₽'):('сэкономлено '+num(r.saved_rub,2)+' ₽'))+' · токены '+((t.prompt||0)+'/'+(t.completion||0))+' · за '+r.days+' дн. · тариф '+(r.tariff_rub_per_1k||0)+' ₽/1k · обновлено '+(r.updated||'—')+'</div>';
+}
+$('eco-refresh').onclick=async()=>{await refreshEconomy();$('ecomsg').textContent='обновлено '+new Date().toLocaleTimeString();};
+$('eco-prov').onchange=refreshEconomy;$('eco-period').onchange=refreshEconomy;
 async function runSelfTest(mode){
  const out=$('st-out');
  if(mode==='full' && !confirm('Full-тест поднимает/останавливает движки и трогает VRAM. Продолжить?')){return;}
@@ -303,7 +349,6 @@ function renderSelfTest(res){
 }
 $('st-fast').onclick=()=>runSelfTest('fast');
 $('st-full').onclick=()=>runSelfTest('full');
-$('st-top').onclick=()=>runSelfTest('fast');
 $('rt-restart').onclick=async()=>{
  const b=$('rt-restart');
  if(!confirm('Перезагрузить llm_router? Текущие запросы прервутся.'))return;
@@ -319,8 +364,11 @@ $('rt-restart').onclick=async()=>{
  alert('Роутер не вернулся за 90 с');
 };
 function fillSelect(id,vals,def){const s=$(id);s.innerHTML='';vals.forEach(v=>{const o=document.createElement('option');o.value=v;o.textContent=v;if(v===def)o.selected=true;s.appendChild(o);});}
-setInterval(refreshHw,4000);setInterval(refreshStatus,4000);setInterval(refreshHealth,15000);setInterval(refreshLog,5000);setInterval(refreshModels,15000);setInterval(refreshRoutes,15000);
-refreshHw();refreshStatus();refreshHealth();refreshModels();refreshRoutes();refreshLog();
+function fillList(id,vals){const s=$(id);if(!s)return;s.innerHTML='';vals.forEach(v=>{const o=document.createElement('option');o.value=v;s.appendChild(o);});}
+function refreshChatModels(){const cm=$('cmodel');if(!cm)return;const cur=cm.value;const pv=$('cprov').value;const names=allModels.filter(m=>!pv||m.provider===pv).map(m=>m.name);fillSelect('cmodel',names,names.includes(cur)?cur:names[0]);}
+$('cprov').onchange=refreshChatModels;
+setInterval(refreshHw,4000);setInterval(refreshStatus,4000);setInterval(refreshHealth,15000);setInterval(refreshLog,5000);setInterval(refreshModels,15000);setInterval(refreshRoutes,15000);setInterval(refreshEconomy,15000);
+refreshHw();refreshStatus();refreshHealth();refreshModels();refreshRoutes();refreshLog();refreshEconomy();
 </script>
 </body>
 </html>

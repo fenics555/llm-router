@@ -12,6 +12,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -26,6 +27,7 @@ def reload_settings(api):
         engine.S = engine.load_settings()
 
 _SEQ = 0
+_SAVE_LOCK = threading.Lock()
 
 def backup_settings(api):
     global _SEQ
@@ -57,8 +59,12 @@ def save_settings(api, data):
     txt = json.dumps(data, ensure_ascii=False, indent=indent)
     if tail_nl:
         txt += "\n"
-    with open(api.settings_path, "w", encoding="utf-8", newline="") as fh:
-        fh.write(txt)
+    # 09.12.2026 (B9): атомарная запись temp + os.replace под локом процесса.
+    with _SAVE_LOCK:
+        tmp = api.settings_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8", newline="") as fh:
+            fh.write(txt)
+        os.replace(tmp, api.settings_path)
 
 def h_status(cmd):
     return {"ok": True, "status": engine.router_status()}
@@ -118,6 +124,7 @@ def h_provider_add(cmd):
     }
     save_settings(API, data)
     reload_settings(API)
+    engine._invalidate("models", "status")
     return {"ok": True, "added": name, "backup": stamp}
 
 def h_provider_edit(cmd):
@@ -132,6 +139,7 @@ def h_provider_edit(cmd):
             p[k] = cmd[k]
     save_settings(API, data)
     reload_settings(API)
+    engine._invalidate("models", "status")
     return {"ok": True, "edited": name, "backup": stamp}
 
 def h_model_switch(cmd):
@@ -146,6 +154,7 @@ def h_model_switch(cmd):
         data.setdefault("model_routing", {})[model] = provider
     save_settings(API, data)
     reload_settings(API)
+    engine._invalidate("ollama_active", "models", "status")
     return {"ok": True, "default": provider, "routing": data.get("model_routing"),
             "backup": stamp}
 
@@ -163,11 +172,26 @@ def h_memory_free(cmd):
     else:
         evicted = engine.evict_ollama()
         action = "ollama evict keep_alive=0" if evicted else "ollama ничего не держит"
+    engine._invalidate("ollama_active", "status")
     return {"ok": True, "action": action, "vram_used_mib": engine.vram_used_mib(),
             "control_port": engine.live_control_port()}
 
+_SECRET_KEYS = {"key", "api_key", "token", "secret", "password", "kilo_auth"}
+
+
+def _mask_secrets(obj):
+    """09.12.2026 (B8): не отдавать секреты через settings_get."""
+    if isinstance(obj, dict):
+        return {k: ("***" if str(k).lower() in _SECRET_KEYS else _mask_secrets(v))
+                for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_mask_secrets(x) for x in obj]
+    return obj
+
+
 def h_settings_get(cmd):
-    return {"ok": True, "settings": json.load(open(API.settings_path, encoding="utf-8"))}
+    return {"ok": True, "settings": _mask_secrets(
+        json.load(open(API.settings_path, encoding="utf-8")))}
 
 def h_settings_set(cmd):
     data = json.load(open(API.settings_path, encoding="utf-8"))
@@ -230,6 +254,7 @@ def h_provider_delete(cmd):
             del data["model_routing"][m]
     save_settings(API, data)
     reload_settings(API)
+    engine._invalidate("models", "status")
     return {"ok": True, "deleted": name, "backup": stamp}
 
 def h_provider_toggle(cmd):
@@ -242,6 +267,7 @@ def h_provider_toggle(cmd):
     p["enabled"] = bool(cmd.get("enabled", not p.get("enabled", True)))
     save_settings(API, data)
     reload_settings(API)
+    engine._invalidate("models", "status")
     return {"ok": True, "name": name, "enabled": p["enabled"], "backup": stamp}
 
 def h_config_backup(cmd):
@@ -258,6 +284,7 @@ def h_config_restore(cmd):
     data = json.load(open(os.path.join(d, src), encoding="utf-8"))
     save_settings(API, data)
     reload_settings(API)
+    engine._invalidate("ollama_active", "models", "status")
     return {"ok": True, "restored_from": src}
 
 def h_health_check(cmd):

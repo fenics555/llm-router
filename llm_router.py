@@ -33,6 +33,28 @@ SETTINGS_PATH = os.path.join(HERE, "settings", "settings.json")
 STOP_FILE = os.path.join(HERE, "ROUTER_STOP")
 CNW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 LOCK = threading.Lock()
+
+# 09.12.2026 (B7): лёгкий потокобезопасный TTL-кэш для дорогих опросов.
+# Витрина и /v1/models не должны каждые 4 с дёргать облачные/локальные бэкенды.
+_CACHE = {}
+_CACHE_LOCK = threading.Lock()
+
+def _cached(key, ttl, factory):
+    now = time.time()
+    with _CACHE_LOCK:
+        ent = _CACHE.get(key)
+        if ent and now - ent[0] < ttl:
+            return ent[1]
+    val = factory()
+    with _CACHE_LOCK:
+        _CACHE[key] = (time.time(), val)
+    return val
+
+def _invalidate(*keys):
+    with _CACHE_LOCK:
+        for k in keys:
+            _CACHE.pop(k, None)
+
 _DLOG = os.path.join("D:", os.sep, "AI", "log")
 LOG_DIR = os.path.join(_DLOG, "llm_router") if os.path.isdir(_DLOG) else os.path.join(HERE, "log")
 
@@ -106,15 +128,20 @@ def _stats_update(mutator):
             st = {}
         mutator(st)
         try:
-            with open(STATS_PATH, "w", encoding="utf-8", newline="") as fh:
+            # 09.12.2026 (B9): атомарная запись через temp + os.replace.
+            tmp = STATS_PATH + ".tmp"
+            with open(tmp, "w", encoding="utf-8", newline="") as fh:
                 json.dump(st, fh, ensure_ascii=False)
+            os.replace(tmp, STATS_PATH)
         except OSError:
             pass
 
 def bump(event, provider=""):
     def upd(st):
         st[event] = st.get(event, 0) + 1
-        if provider:
+        # 09.12.2026 (B1): by_provider — только реальные провайдеры; события
+        # (например mem_switches) имеют собственный корневой счётчик.
+        if provider and event == "requests":
             bp = st.setdefault("by_provider", {})
             bp[provider] = bp.get(provider, 0) + 1
     _stats_update(upd)
@@ -323,6 +350,10 @@ def wait_vram(deadline_s=60):
     return vram_used_mib()
 
 def ollama_active_model():
+    """TTL-кэш 5 с: на пути Strata-запроса не дёргаем /api/ps каждый раз."""
+    return _cached("ollama_active", 5.0, _ollama_active_uncached)
+
+def _ollama_active_uncached():
     try:
         data = _json_get(S["ollama_base"] + "/api/ps", timeout=5)
         models = data.get("models") or []
@@ -341,6 +372,7 @@ def evict_ollama():
         _req(S["ollama_base"] + "/api/generate",
             {"model": active, "prompt": "", "keep_alive": 0}, timeout=20)
         log("evict_ollama: %s -> keep_alive=0" % active)
+        _invalidate("ollama_active")
         return active
     except Exception as exc:  # noqa: BLE001
         log("evict_ollama: %s" % exc)
@@ -1236,14 +1268,18 @@ def _sync_kilo_key():
         log("sync_kilo_key: %s" % exc)
 
 def route_provider(model):
+    """Вернуть (provider, clean_model) или (None, model), если маршрута нет.
+    09.12.2026 (K1/K2/B6): никакого молчаливого слива неизвестных моделей в
+    default_provider — честная ошибка лучше чужого 503/404 от strata."""
     providers = S.get("providers", {})
     if isinstance(model, str) and ":" in model:
         pre, rest = model.split(":", 1)
         if pre in providers and providers[pre].get("enabled", True):
             return pre, rest
     p = (S.get("model_routing") or {}).get(str(model or ""))
-    p = p or S.get("default_provider", "ollama")
-    return p, model
+    if p in providers and providers[p].get("enabled", True):
+        return p, model
+    return None, model
 
 def kilo_auth_key(auth_id="1"):
     """Ключ облачного провайдера из хранилища Kilo (~/.local/share/kilo/auth.json)."""
@@ -1265,6 +1301,10 @@ def provider_headers(name):
     return {"Authorization": "Bearer %s" % key} if key else {}
 
 def models_list():
+    """TTL-кэш 6 с вокруг живого опроса провайдеров (B7)."""
+    return _cached("models", 6.0, _models_list_uncached)
+
+def _models_list_uncached():
     """Реальные модели провайдеров. Недоступный провайдер просто не даёт моделей —
     фейковых записей «(недоступен)» не создаём (доступность видна в
     /gateway/status: providers[].available и в карточке «Провайдеры» слева)."""
@@ -1300,6 +1340,10 @@ def _provider_alive(name, cfg):
         return False
 
 def router_status():
+    """TTL-кэш 5 с: hw/loaded-опросы дорогие (WMI/ps), UI зовёт их часто (B7)."""
+    return _cached("status", 5.0, _router_status_uncached)
+
+def _router_status_uncached():
     procs = engine_processes()
     loaded = get_loaded_models()
     return {
@@ -1698,7 +1742,10 @@ def _key(cfg, name):
     return provider_headers(name).get("Authorization")
 
 def _account_stream(provider, resp):
-    """Проксировать поток и учесть usage из финального чанка (SSE include_usage / Ollama eval_count)."""
+    """Проксировать поток и учесть usage СТРОГО ОДИН РАЗ (B4): последний чанк с
+    usage (SSE include_usage) или финальный Ollama done+eval_count. Учёт — в
+    finally, поэтому закрытие генератора на середине не даёт двойного счёта."""
+    last = None
     try:
         for raw in resp:
             yield raw
@@ -1720,44 +1767,119 @@ def _account_stream(provider, resp):
                 continue
             u = obj.get("usage")
             if isinstance(u, dict) and (u.get("prompt_tokens") or u.get("completion_tokens")):
-                account_usage(provider, u)
+                last = u
             elif obj.get("done") and (obj.get("eval_count") or obj.get("prompt_eval_count")):
-                account_usage(provider, {"prompt_tokens": obj.get("prompt_eval_count") or 0,
-                                         "completion_tokens": obj.get("eval_count") or 0})
+                last = {"prompt_tokens": obj.get("prompt_eval_count") or 0,
+                        "completion_tokens": obj.get("eval_count") or 0}
     finally:
+        if last:
+            try:
+                account_usage(provider, last)
+            except Exception:  # noqa: BLE001
+                pass
         try:
             resp.close()
         except Exception:  # noqa: BLE001
             pass
 
-def _sse_to_ndjson(resp, model):
-    for raw in resp:
-        line = raw.decode("utf-8", "replace").strip()
-        if not line.startswith("data:"):
-            continue
-        payload = line[5:].strip()
-        if payload == "[DONE]":
-            break
+def _sse_to_ndjson(provider, resp, model):
+    """OpenAI SSE -> Ollama NDJSON; usage учитывается один раз (B3)."""
+    last = None
+    try:
+        for raw in resp:
+            line = raw.decode("utf-8", "replace").strip()
+            if not line.startswith("data:"):
+                continue
+            payload = line[5:].strip()
+            if payload == "[DONE]":
+                break
+            try:
+                d = json.loads(payload)
+            except Exception:  # noqa: BLE001
+                continue
+            u = d.get("usage")
+            if isinstance(u, dict) and (u.get("prompt_tokens") or u.get("completion_tokens")):
+                last = u
+            delta = ((d.get("choices") or [{}])[0]).get("delta") or {}
+            c = delta.get("content") or ""
+            th = delta.get("reasoning_content") or delta.get("reasoning") or delta.get("thinking") or ""
+            if c or th:
+                msg = {"role": "assistant", "content": c}
+                if th:
+                    msg["thinking"] = th
+                yield (json.dumps({"model": model, "message": msg, "done": False},
+                                  ensure_ascii=False) + "\n").encode("utf-8")
+        yield (json.dumps({"model": model, "message": {"role": "assistant", "content": ""},
+                           "done": True, "done_reason": "stop"}, ensure_ascii=False)
+               + "\n").encode("utf-8")
+    finally:
+        if last:
+            try:
+                account_usage(provider, last)
+            except Exception:  # noqa: BLE001
+                pass
         try:
-            d = json.loads(payload)
+            resp.close()
         except Exception:  # noqa: BLE001
-            continue
-        delta = ((d.get("choices") or [{}])[0]).get("delta") or {}
-        c = delta.get("content") or ""
-        th = delta.get("reasoning_content") or delta.get("reasoning") or delta.get("thinking") or ""
-        if c or th:
-            msg = {"role": "assistant", "content": c}
-            if th:
-                msg["thinking"] = th
-            yield (json.dumps({"model": model, "message": msg, "done": False},
-                              ensure_ascii=False) + "\n").encode("utf-8")
-    yield (json.dumps({"model": model, "message": {"role": "assistant", "content": ""},
-                       "done": True, "done_reason": "stop"}, ensure_ascii=False)
-           + "\n").encode("utf-8")
+            pass
+
+def _ollama_to_sse(provider, resp, model):
+    """Ollama NDJSON -> OpenAI SSE для stream=true клиента OpenAI (B2)."""
+    last = None
+    try:
+        for raw in resp:
+            try:
+                line = raw.decode("utf-8", "replace").strip()
+            except Exception:  # noqa: BLE001
+                continue
+            if not line:
+                continue
+            try:
+                d = json.loads(line)
+            except Exception:  # noqa: BLE001
+                continue
+            if not isinstance(d, dict):
+                continue
+            if d.get("done") and (d.get("eval_count") or d.get("prompt_eval_count")):
+                last = {"prompt_tokens": d.get("prompt_eval_count") or 0,
+                        "completion_tokens": d.get("eval_count") or 0}
+            msg = d.get("message") or {}
+            c = msg.get("content") or d.get("response") or ""
+            th = msg.get("thinking") or ""
+            if c or th:
+                delta = {"content": c}
+                if th:
+                    delta["reasoning_content"] = th
+                chunk = {"id": "chatcmpl-router", "object": "chat.completion.chunk",
+                         "model": model,
+                         "choices": [{"index": 0, "delta": delta, "finish_reason": None}]}
+                yield ("data: " + json.dumps(chunk, ensure_ascii=False) + "\n\n").encode("utf-8")
+            if d.get("done"):
+                chunk = {"id": "chatcmpl-router", "object": "chat.completion.chunk",
+                         "model": model,
+                         "choices": [{"index": 0, "delta": {},
+                                      "finish_reason": d.get("done_reason") or "stop"}]}
+                yield ("data: " + json.dumps(chunk, ensure_ascii=False) + "\n\n").encode("utf-8")
+                yield b"data: [DONE]\n\n"
+                break
+    finally:
+        if last:
+            try:
+                account_usage(provider, last)
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            resp.close()
+        except Exception:  # noqa: BLE001
+            pass
 
 def handle_chat(body, client_fmt):
     """client_fmt: 'openai' (/v1/chat/completions) или 'ollama' (/api/chat, /api/generate)."""
     provider, clean = route_provider(body.get("model"))
+    if not provider:
+        msg = "модель не маршрутизирована: %s" % (body.get("model") or "")
+        return 404, "application/json; charset=utf-8", [json.dumps(
+            {"error": msg}, ensure_ascii=False).encode("utf-8")]
     cfg = S["providers"].get(provider) or {}
     base = cfg.get("base", "")
     bump("requests", provider)
@@ -1780,8 +1902,11 @@ def handle_chat(body, client_fmt):
     if cfg.get("type") == "ollama":
         ep = "/api/chat" if client_fmt == "ollama" or o.get("messages") else "/api/generate"
         r = _req(base + ep, {**o, "stream": stream}, headers=hdr)
-        if stream and client_fmt == "ollama":
-            return 200, "application/x-ndjson; charset=utf-8", _account_stream(provider, r)
+        if stream:
+            if client_fmt == "ollama":
+                return 200, "application/x-ndjson; charset=utf-8", _account_stream(provider, r)
+            # B2: OpenAI-клиент + stream на Ollama-бэкенде — NDJSON->SSE, без r.read().
+            return 200, "text/event-stream; charset=utf-8", _ollama_to_sse(provider, r, o["model"])
         data = json.loads(r.read().decode("utf-8"))
         account_usage(provider, {"prompt_tokens": data.get("prompt_eval_count") or 0,
                                  "completion_tokens": data.get("eval_count") or 0})
@@ -1803,7 +1928,7 @@ def handle_chat(body, client_fmt):
     if stream:
         if client_fmt == "openai":
             return 200, "text/event-stream; charset=utf-8", _account_stream(provider, resp)
-        return 200, "application/x-ndjson; charset=utf-8", _sse_to_ndjson(resp, o["model"])
+        return 200, "application/x-ndjson; charset=utf-8", _sse_to_ndjson(provider, resp, o["model"])
     data = json.loads(resp.read().decode("utf-8"))
     account_usage(provider, data.get("usage") or {})
     if client_fmt == "openai":
@@ -1821,6 +1946,9 @@ def handle_chat(body, client_fmt):
         ensure_ascii=False).encode("utf-8")]
 
 class Router(BaseHTTPRequestHandler):
+    # 09.12.2026: снять Nagle/delayed-ACK — мелкие SSE-чанки уходят сразу.
+    disable_nagle_algorithm = True
+
     def _json(self, obj, code=200):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
@@ -1938,12 +2066,6 @@ class Router(BaseHTTPRequestHandler):
         log("POST %s model=%s" % (path, body.get("model")))
         try:
             code, ctype, chunks = handle_chat(body, fmt)
-            self.send_response(code)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.end_headers()
-            for ch in chunks:
-                self.wfile.write(ch)
         except urllib.error.HTTPError as exc:
             detail = ""
             try:
@@ -1953,10 +2075,29 @@ class Router(BaseHTTPRequestHandler):
             bump("errors")
             log("upstream %s: %s" % (exc.code, detail))
             self._json({"error": {"code": exc.code, "detail": detail}}, exc.code)
+            return
         except Exception as exc:  # noqa: BLE001
             bump("errors")
             log("router error: %s" % exc)
             self._json({"error": str(exc)[:200]}, 500)
+            return
+        # B5: заголовки ушли — ошибку стрима не превращаем во второй JSON-ответ.
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
+        try:
+            for ch in chunks:
+                self.wfile.write(ch)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            _close = getattr(chunks, "close", None)
+            if _close:
+                try:
+                    _close()
+                except Exception:  # noqa: BLE001
+                    pass
 
     def log_message(self, fmt, *args):  # noqa: A003
         return

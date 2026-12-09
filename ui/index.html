@@ -319,7 +319,7 @@ async function refreshEconomy(){
   '<div class="mrow"><span>Облако: баланс</span><b>'+bal+'</b></div>'+
   '<div class="mrow"><span>Локально: сэкономлено (все)</span><b>'+num(T.local_saved_rub,2)+' ₽</b></div>'+
   '<div class="mrow"><span>Токены in/out (облако · локалка)</span><b>'+((tct.prompt||0)+'/'+(tct.completion||0))+' · '+((tlt.prompt||0)+'/'+(tlt.completion||0))+'</b></div>'+
-  '<div class="meta">выбран '+esc(r.provider)+' · '+(r.cloud?('потрачено '+num(r.cost_rub,2)+' ₽'):('сэкономлено '+num(r.saved_rub,2)+' ₽'))+' · токены '+((t.prompt||0)+'/'+(t.completion||0))+' · за '+r.days+' дн. · тариф '+(r.tariff_rub_per_1k||0)+' ₽/1k · обновлено '+(r.updated||'—')+'</div>';
+  '<div class="meta">выбран '+esc(r.provider)+' · '+(r.cloud?('потрачено '+num(r.cost_rub,2)+' ₽'):('сэкономлено '+num(r.saved_rub,2)+' ₽'))+' · токены '+((t.prompt||0)+'/'+(t.completion||0))+' · за '+r.days+' дн. · тариф '+(r.tariff?((r.tariff.input_rub_per_1m||0)+'/'+(r.tariff.output_rub_per_1m||0)+' ₽/1M'):'—')+' · обновлено '+(r.updated||'—')+'</div>';
 }
 $('eco-refresh').onclick=async()=>{await refreshEconomy();$('ecomsg').textContent='обновлено '+new Date().toLocaleTimeString();};
 $('eco-prov').onchange=refreshEconomy;$('eco-period').onchange=refreshEconomy;

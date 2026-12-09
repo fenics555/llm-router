@@ -126,12 +126,20 @@ def read_stats():
         return {}
 
 def economy_tariff():
-    """Тариф облака (₽ за 1k токенов) для расчёта виртуальной экономии локальной работы."""
+    """Тарифы облака ₽ за 1M токенов (ввод/вывод) для виртуальной экономии локальной работы."""
     t = S.get("economy") or {}
-    try:
-        return float(t.get("cloud_price_rub_per_1k") or 0.0)
-    except (TypeError, ValueError):
-        return 0.0
+
+    def _f(key, dflt):
+        try:
+            return float(t.get(key, dflt))
+        except (TypeError, ValueError):
+            return dflt
+
+    if "cloud_price_rub_per_1k" in t and "input_rub_per_1m" not in t:
+        flat = _f("cloud_price_rub_per_1k", 0.0) * 1000.0
+        return {"input_rub_per_1m": flat, "output_rub_per_1m": flat}
+    return {"input_rub_per_1m": _f("input_rub_per_1m", 150.0),
+            "output_rub_per_1m": _f("output_rub_per_1m", 600.0)}
 
 def account_usage(provider, usage):
     """Учёт экономики дома по провайдерам и дням: облако — затраты/баланс; локаль — экономия (₽)."""
@@ -155,7 +163,7 @@ def account_usage(provider, usage):
         eco = st.setdefault("economy", {})
         pv = eco.setdefault("by_provider", {}).setdefault(provider, {})
         dd = pv.setdefault("days", {}).setdefault(
-            day, {"cost_rub": 0.0, "saved_rub": 0.0, "prompt": 0, "completion": 0})
+            day, {"cost_rub": 0.0, "prompt": 0, "completion": 0})
         dd["prompt"] += pt
         dd["completion"] += ct
         if cloud:
@@ -165,26 +173,23 @@ def account_usage(provider, usage):
                     pv["balance_rub"] = round(float(bal), 2)
                 except (TypeError, ValueError):
                     pass
-        else:
-            dd["saved_rub"] = round(dd.get("saved_rub", 0.0) + (pt + ct) * rate / 1000.0, 4)
         pv["cloud"] = cloud
-        eco["tariff_rub_per_1k"] = rate
+        eco["tariff"] = rate
         eco["updated"] = time.strftime("%Y-%m-%d %H:%M:%S")
     _stats_update(upd)
 
 _PERIOD_DAYS = {"day": 1, "week": 7, "month": 30, "year": 365}
 
 def _sum_days(days, cutoff):
-    """Свернуть дневные бакеты провайдера в (cost_rub, saved_rub, prompt, completion) за период."""
-    cost = saved = 0.0
+    """Свернуть дневные бакеты провайдера в (cost_rub, prompt, completion) за период."""
+    cost = 0.0
     pt = ct = 0
     for d, v in (days or {}).items():
         if d >= cutoff:
             cost += float(v.get("cost_rub") or 0.0)
-            saved += float(v.get("saved_rub") or 0.0)
             pt += int(v.get("prompt") or 0)
             ct += int(v.get("completion") or 0)
-    return cost, saved, pt, ct
+    return cost, pt, ct
 
 def economy_view(provider="", period="week"):
     """Экономика дома: по выбранному провайдеру + итоги (облако/локалка) за период (₽)."""
@@ -195,35 +200,42 @@ def economy_view(provider="", period="week"):
         provider = "aitunnel" if "aitunnel" in providers else (providers[0] if providers else "")
     days = _PERIOD_DAYS.get(period, 7)
     cutoff = (datetime.date.today() - datetime.timedelta(days=days - 1)).isoformat()
+    tar = economy_tariff()
+
+    def saved_of(pt, ct):
+        return round(pt * tar["input_rub_per_1m"] / 1e6
+                     + ct * tar["output_rub_per_1m"] / 1e6, 6)
+
     pv = bp.get(provider) or {}
-    cost, saved, pt, ct = _sum_days(pv.get("days"), cutoff)
-    tc = ts = 0.0
+    pcost, ppt, pct = _sum_days(pv.get("days"), cutoff)
+    pcloud = bool((S.get("providers", {}).get(provider) or {}).get("cloud"))
+    tc_cost = 0.0
     tcp = tcc = tlp = tlc = 0
     tbal = None
     for name, p in bp.items():
         is_cloud = bool((S.get("providers", {}).get(name) or {}).get("cloud"))
-        c, s, pp, cc = _sum_days(p.get("days"), cutoff)
+        c, pp, cc = _sum_days(p.get("days"), cutoff)
         if is_cloud:
-            tc += c
+            tc_cost += c
             tcp += pp
             tcc += cc
             if p.get("balance_rub") is not None and (name == provider or tbal is None):
                 tbal = float(p["balance_rub"])
         else:
-            ts += s
             tlp += pp
             tlc += cc
     return {"ok": True, "provider": provider, "period": period, "days": days,
-            "cloud": bool((S.get("providers", {}).get(provider) or {}).get("cloud")),
-            "cost_rub": round(cost, 4), "saved_rub": round(saved, 4),
+            "cloud": pcloud,
+            "cost_rub": round(pcost, 4) if pcloud else 0.0,
+            "saved_rub": 0.0 if pcloud else saved_of(ppt, pct),
             "balance_rub": pv.get("balance_rub"),
-            "tokens": {"prompt": pt, "completion": ct},
+            "tokens": {"prompt": ppt, "completion": pct},
             "providers": providers,
-            "totals": {"cloud_cost_rub": round(tc, 4), "cloud_balance_rub": tbal,
-                       "local_saved_rub": round(ts, 4),
+            "totals": {"cloud_cost_rub": round(tc_cost, 4), "cloud_balance_rub": tbal,
+                       "local_saved_rub": saved_of(tlp, tlc),
                        "cloud_tokens": {"prompt": tcp, "completion": tcc},
                        "local_tokens": {"prompt": tlp, "completion": tlc}},
-            "tariff_rub_per_1k": economy_tariff(),
+            "tariff": tar,
             "updated": eco.get("updated")}
 
 def _req(url, body=None, timeout=30, headers=None, method=None):
@@ -1685,6 +1697,39 @@ def _ui_async(name, handler, cmd):
 def _key(cfg, name):
     return provider_headers(name).get("Authorization")
 
+def _account_stream(provider, resp):
+    """Проксировать поток и учесть usage из финального чанка (SSE include_usage / Ollama eval_count)."""
+    try:
+        for raw in resp:
+            yield raw
+            try:
+                line = raw.decode("utf-8", "replace").strip()
+            except Exception:  # noqa: BLE001
+                continue
+            if not line:
+                continue
+            if line.startswith("data:"):
+                line = line[5:].strip()
+                if not line or line == "[DONE]":
+                    continue
+            try:
+                obj = json.loads(line)
+            except Exception:  # noqa: BLE001
+                continue
+            if not isinstance(obj, dict):
+                continue
+            u = obj.get("usage")
+            if isinstance(u, dict) and (u.get("prompt_tokens") or u.get("completion_tokens")):
+                account_usage(provider, u)
+            elif obj.get("done") and (obj.get("eval_count") or obj.get("prompt_eval_count")):
+                account_usage(provider, {"prompt_tokens": obj.get("prompt_eval_count") or 0,
+                                         "completion_tokens": obj.get("eval_count") or 0})
+    finally:
+        try:
+            resp.close()
+        except Exception:  # noqa: BLE001
+            pass
+
 def _sse_to_ndjson(resp, model):
     for raw in resp:
         line = raw.decode("utf-8", "replace").strip()
@@ -1736,7 +1781,7 @@ def handle_chat(body, client_fmt):
         ep = "/api/chat" if client_fmt == "ollama" or o.get("messages") else "/api/generate"
         r = _req(base + ep, {**o, "stream": stream}, headers=hdr)
         if stream and client_fmt == "ollama":
-            return 200, "application/x-ndjson; charset=utf-8", r
+            return 200, "application/x-ndjson; charset=utf-8", _account_stream(provider, r)
         data = json.loads(r.read().decode("utf-8"))
         account_usage(provider, {"prompt_tokens": data.get("prompt_eval_count") or 0,
                                  "completion_tokens": data.get("eval_count") or 0})
@@ -1750,10 +1795,14 @@ def handle_chat(body, client_fmt):
                 ensure_ascii=False).encode("utf-8")]
         return 200, "application/json; charset=utf-8", [json.dumps(
             data, ensure_ascii=False).encode("utf-8")]
+    if stream:
+        so = o.get("stream_options") or {}
+        so["include_usage"] = True
+        o["stream_options"] = so
     resp = _req(base + "/v1/chat/completions", o, headers=hdr)
     if stream:
         if client_fmt == "openai":
-            return 200, "text/event-stream; charset=utf-8", resp
+            return 200, "text/event-stream; charset=utf-8", _account_stream(provider, resp)
         return 200, "application/x-ndjson; charset=utf-8", _sse_to_ndjson(resp, o["model"])
     data = json.loads(resp.read().decode("utf-8"))
     account_usage(provider, data.get("usage") or {})

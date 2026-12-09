@@ -22,6 +22,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -38,6 +39,38 @@ LOCK = threading.Lock()
 # Витрина и /v1/models не должны каждые 4 с дёргать облачные/локальные бэкенды.
 _CACHE = {}
 _CACHE_LOCK = threading.Lock()
+
+# Мягкий необязательный мост в home_log (D:\AI\tools\agent). Нет модуля — работаем локально.
+try:
+    _HL_PATH = r"D:\AI\tools\agent"
+    if os.path.isdir(_HL_PATH) and _HL_PATH not in sys.path:
+        sys.path.insert(0, _HL_PATH)
+    import home_log as _HL  # noqa: E402
+except ImportError:
+    _HL = None
+except Exception:  # noqa: BLE001
+    _HL = None
+
+
+def _home_level(line):
+    s = str(line or "").lower()
+    if any(x in s for x in ("error", "err:", "fail", "failed", "отказ", "ошиб")):
+        return "ERROR"
+    if any(x in s for x in ("warn", "retry", "ретра", "предупр", "timeout")):
+        return "WARN"
+    return "INFO"
+
+
+def _home_req(self, method, path):
+    try:
+        rid = self.headers.get("X-Run-Id") or _HL.new_run_id()
+        _HL.set_run_id(rid)
+        self._home_run_id = rid
+        _HL.emit("LLM", "INFO", "llm_router", "request", "%s %s" % (method, path),
+                 run_id=rid, method=method, path=path)
+    except Exception:  # noqa: BLE001
+        pass
+
 
 def _cached(key, ttl, factory):
     now = time.time()
@@ -82,6 +115,11 @@ PORT = int(S.get("port", 11510))
 
 def log(line):
     s = "[%s] %s" % (datetime.datetime.now().strftime("%H:%M:%S"), line)
+    try:
+        if _HL is not None:
+            _HL.emit("LLM", _home_level(line), "llm_router", "log", line)
+    except Exception:  # noqa: BLE001
+        pass
     try:
         os.makedirs(LOG_DIR, exist_ok=True)
         with open(os.path.join(LOG_DIR, "llm_router.log"), "a", encoding="utf-8") as fh:
@@ -1962,6 +2000,7 @@ class Router(BaseHTTPRequestHandler):
         global S
         S = load_settings()
         path = self.path.split("?")[0].rstrip("/")
+        _home_req(self, "GET", path)
         if path in ("/api/tags", "/v1/models", "/models"):
             m = models_list()
             self._json({"models": m,
@@ -2026,6 +2065,7 @@ class Router(BaseHTTPRequestHandler):
         global S
         S = load_settings()
         path = self.path.split("?")[0].rstrip("/")
+        _home_req(self, "POST", path)
         n = int(self.headers.get("Content-Length") or 0)
         try:
             body = json.loads((self.rfile.read(n) or b"").decode("utf-8")) or {}

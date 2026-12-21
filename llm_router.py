@@ -1254,11 +1254,16 @@ def ensure_strata_loaded(model):
         return True
     base = "http://127.0.0.1:%d" % p
     st = _json_get(base + "/api/native", headers=auth())
+    installed = (st.get("installed") or {}).get("models") or []
+    target = model
+    for m in installed:
+        if str(model).strip() in (str(m.get("model")), str(m.get("model_name"))):
+            target = str(m.get("model"))
+            break
     insts = st.get("instances") or []
     loaded = next((i.get("model") for i in insts if i.get("status") == "ready"), None)
-    if loaded and loaded.strip() == model.strip():
+    if loaded and str(loaded).strip() == target.strip():
         return True
-    state = None
     for i in insts:
         try:
             _req(base + "/api/native/instances/%s/unload" % i.get("id"),
@@ -1266,18 +1271,32 @@ def ensure_strata_loaded(model):
         except Exception:  # noqa: BLE001
             pass
     wait_vram()
+    state = None
     try:
-        with _req(base + "/api/native/operations",
-                  body={"kind": "load", "args": {"model": model}},
-                  headers=auth(), timeout=30) as jr:
-            jid = (json.loads(jr.read().decode("utf-8")) or {}).get("id")
+        jid = None
+        for _ in range(30):
+            st = _json_get(base + "/api/native", headers=auth())
+            if any(x.get("state") == "running" for x in (st.get("jobs") or [])):
+                time.sleep(2)
+                continue
+            try:
+                with _req(base + "/api/native/operations",
+                          body={"kind": "load", "args": {"model": target}},
+                          headers=auth(), timeout=30) as jr:
+                    jid = (json.loads(jr.read().decode("utf-8")) or {}).get("id")
+                break
+            except Exception as exc:  # noqa: BLE001
+                if getattr(exc, "code", None) == 409 or "409" in str(exc):
+                    time.sleep(2)
+                    continue
+                raise
         deadline = time.time() + int(S.get("strata_load_wait", 900))
-        while time.time() < deadline:
+        while jid and time.time() < deadline:
             st = _json_get(base + "/api/native", headers=auth())
             j = next((x for x in (st.get("jobs") or []) if x.get("id") == jid), None)
             if j and j.get("state") in ("done", "error", "cancelled"):
                 state = j.get("state")
-                log("load %s: %s" % (model, state))
+                log("load %s: %s" % (target, state))
                 break
             time.sleep(2)
     except Exception as exc:  # noqa: BLE001

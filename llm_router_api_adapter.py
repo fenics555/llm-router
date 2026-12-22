@@ -155,8 +155,22 @@ def h_model_switch(cmd):
     save_settings(API, data)
     reload_settings(API)
     engine._invalidate("ollama_active", "models", "status")
-    return {"ok": True, "default": provider, "routing": data.get("model_routing"),
-            "backup": stamp}
+    loaded = None
+    if cmd.get("apply"):
+        clean = model.split(":", 1)[1] if model.startswith(provider + ":") else model
+        try:
+            if provider == "strata":
+                loaded = engine.ensure_strata_loaded(clean)
+            elif not (data.get("providers") or {}).get(provider, {}).get("cloud"):
+                engine.ensure_memory(provider)
+                loaded = True
+            else:
+                loaded = True
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": "switch: %s" % str(exc)[:150]}
+        engine._invalidate("ollama_active", "models", "status")
+    return {"ok": bool(loaded) if cmd.get("apply") else True, "default": provider,
+            "model": model, "routing": data.get("model_routing"), "backup": stamp}
 
 def h_memory_free(cmd):
     target = str(cmd.get("target") or "")

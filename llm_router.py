@@ -493,6 +493,28 @@ def _drain_pipe(stream):
                 pass
     threading.Thread(target=run, daemon=True).start()
 
+def _strata_profile_model(profile):
+    """Имя модели из сохранённого профиля Strata (plan.model_name)."""
+    cmd = S.get("strata_cmd") or default_strata_cmd()
+    if not cmd or not os.path.isfile(cmd):
+        return ""
+    try:
+        r = subprocess.run(["cmd", "/c", cmd, "profile", "show", profile,
+                            "--output", "json"],
+                           stdin=subprocess.DEVNULL, capture_output=True,
+                           creationflags=CNW, timeout=30)
+        j = json.loads((r.stdout or b"{}").decode("utf-8", "replace"))
+        model = str((j.get("plan") or {}).get("model_name") or j.get("model_name") or "")
+        if not model:
+            src = str((j.get("profile") or {}).get("source_config") or "")
+            if src and os.path.isfile(src):
+                with open(src, "r", encoding="utf-8") as fh:
+                    model = str(json.load(fh).get("model_name") or "")
+        return model
+    except Exception as exc:  # noqa: BLE001
+        log("_strata_profile_model %s: %s" % (profile, exc))
+        return ""
+
 def start_server(provider):
     """Тихий запуск сервера с управлением приоритетом."""
     try:
@@ -511,6 +533,21 @@ def start_server(provider):
                 fallback = os.path.expandvars(str(fallback))
                 log("server_start: профиль %s невалиден, автовосстановление из %s" % (profile, fallback))
                 _repair_profile(profile, fallback)
+            if live_control_port():
+                tgt = _strata_profile_model(profile)
+                if tgt and ensure_strata_loaded(tgt):
+                    log("server_start: strata поднята через host, модель %s" % tgt)
+                    return True
+            if strata_alive():
+                base = strata_base().rstrip("/")
+                try:
+                    _req(base + "/load", body={},
+                         headers={**provider_headers("strata"), "Origin": base},
+                         timeout=180)
+                    log("server_start: strata уже отвечает, модель догружена (/load)")
+                except Exception as exc:  # noqa: BLE001
+                    log("server_start strata /load: %s" % exc)
+                return True
             log("server_start cmd: %s runtime start --profile %s" % (cmd, profile))
             p = subprocess.Popen(["cmd", "/c", cmd, "runtime", "start", "--profile", profile],
                                  stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -521,6 +558,26 @@ def start_server(provider):
                 p.stdout.close()
                 p.stderr.close()
                 log("server_start strata failed rc=%s: %s" % (p.returncode, err))
+                if "live managed runtime" in err or "already has a live" in err:
+                    log("server_start strata: runtime уже живой — перезапуск профиля %s" % profile)
+                    wait_s = int(S.get("strata_boot_wait", 600))
+                    try:
+                        subprocess.run(["cmd", "/c", cmd, "runtime", "stop", "--profile", profile],
+                                       stdin=subprocess.DEVNULL, capture_output=True,
+                                       creationflags=CNW, timeout=90)
+                        time.sleep(2)
+                        r = subprocess.run(
+                            ["cmd", "/c", cmd, "runtime", "start", "--profile", profile,
+                             "--wait", str(wait_s)],
+                            stdin=subprocess.DEVNULL, capture_output=True,
+                            creationflags=CNW, timeout=wait_s + 30)
+                        if r.returncode == 0:
+                            log("server_start: strata runtime restarted --profile %s" % profile)
+                            return True
+                        e2 = (r.stderr or r.stdout or b"").decode("utf-8", "replace").strip()[:300]
+                        log("server_start strata restart failed rc=%s: %s" % (r.returncode, e2))
+                    except Exception as exc:  # noqa: BLE001
+                        log("server_start strata restart error: %s" % exc)
                 return False
             _drain_pipe(p.stdout)
             _drain_pipe(p.stderr)
@@ -547,13 +604,35 @@ def stop_server(provider):
         elif provider == "strata":
             port = live_control_port()
             if port:
-                _req(f"http://127.0.0.1:{port}/api/engine/stop", method="POST")
-                log(f"server_stop: strata via port {port}")
-                return True
-            else:
-                subprocess.run(["taskkill", "/F", "/IM", "strata.exe"], creationflags=CNW)
-                log("server_stop: strata (taskkill)")
-                return True
+                base = "http://127.0.0.1:%d" % port
+                try:
+                    st = _json_get(base + "/api/native", headers=auth())
+                    insts = st.get("instances") or []
+                    for i in insts:
+                        _req(base + "/api/native/instances/%s/unload" % i.get("id"),
+                             body={}, headers=auth(), timeout=30)
+                    if insts:
+                        log("server_stop: strata unloaded %d instance(s) via host %d"
+                            % (len(insts), port))
+                        return True
+                    _req(base + "/api/engine/stop", method="POST")
+                    log(f"server_stop: strata via port {port}")
+                    return True
+                except Exception as exc:  # noqa: BLE001
+                    log("server_stop strata host: %s" % exc)
+            base = strata_base()
+            if base:
+                try:
+                    _req(base.rstrip("/") + "/unload", body={},
+                         headers={**provider_headers("strata"), "Origin": base.rstrip("/")},
+                         timeout=30)
+                    log(f"server_stop: strata unloaded via {base}")
+                    return True
+                except Exception as exc:  # noqa: BLE001
+                    log("server_stop strata /unload: %s" % exc)
+            subprocess.run(["taskkill", "/F", "/IM", "strata.exe"], creationflags=CNW)
+            log("server_stop: strata (taskkill)")
+            return True
         elif provider == "llamacpp":
             subprocess.run(["taskkill", "/F", "/IM", "llama-server.exe"], creationflags=CNW)
             log("server_stop: llama.cpp")
@@ -594,35 +673,38 @@ def _get_engine_name(provider):
 def unload_model(model_name):
     """Выгрузить конкретную модель из памяти."""
     try:
-        # 1. Находим провайдера для этой модели
-        provider_name = None
-        for name, cfg in S.get("providers", {}).items():
-            # Проверка: модель начинается с "provider:model" или просто "model" (если провайдер дефолтный)
-            if model_name.startswith(f"{name}:") or (name == S.get("default_provider") and ":" not in model_name):
-                provider_name = name
-                break
-        
+        provider_name, clean = route_provider(model_name)
+        if not provider_name:
+            for name, cfg in S.get("providers", {}).items():
+                if model_name.startswith(f"{name}:") or (name == S.get("default_provider") and ":" not in model_name):
+                    provider_name = name
+                    clean = model_name
+                    break
         if not provider_name:
             return False
 
-        # 2. Выполняем выгрузку
         if provider_name == "ollama":
-            # Ollama выгружает текущую активную модель через keep_alive=0
             return evict_ollama() is not None
         elif provider_name == "strata":
-            # Используем API Strata для unload конкретной модели
             port = live_control_port()
-            if not port: return False
-            base = f"http://127.0.0.1:{port}"
-            # Согласно SKILL_strata_index.md §66: POST /api/native/operations {"kind":"unload","model":...}
-            # Или POST /api/native/<id>/unload. Мы попробуем operations.
-            _req(f"{base}/api/native/operations", 
-                 body={"kind": "unload", "model": model_name}, 
-                 headers=auth())
-            log(f"unload_model: {model_name} via Strata API")
-            return True
+            if port:
+                base = f"http://127.0.0.1:{port}"
+                st = _json_get(base + "/api/native", headers=auth())
+                insts = st.get("instances") or []
+                hit = [i for i in insts if str(i.get("model")) == str(clean)] or insts
+                for i in hit:
+                    _req(base + "/api/native/instances/%s/unload" % i.get("id"),
+                         body={}, headers=auth(), timeout=30)
+                log(f"unload_model: {clean} via host ({len(hit)} instance(s))")
+                return True
+            base2 = strata_base().rstrip("/")
+            if base2:
+                _req(base2 + "/unload", body={},
+                     headers={**provider_headers("strata"), "Origin": base2}, timeout=60)
+                log(f"unload_model: {clean} via {base2}/unload")
+                return True
+            return False
         elif provider_name == "llamacpp":
-            # Для llama.cpp просто убиваем процесс, так как он одномодельный
             subprocess.run(["taskkill", "/F", "/IM", "llama-server.exe"], creationflags=CNW)
             log(f"unload_model: {model_name} via llama.cpp kill")
             return True
@@ -1382,6 +1464,19 @@ def _models_list_uncached():
                                    "provider": name, "model": m.get("id"), "cloud": cloud})
         except Exception:  # noqa: BLE001
             continue
+    try:
+        p = live_control_port()
+        if p and (S.get("providers") or {}).get("strata", {}).get("enabled", True):
+            st = _json_get("http://127.0.0.1:%d/api/native" % p, timeout=5, headers=auth())
+            have = {str(m.get("name")) for m in models if m.get("provider") == "strata"}
+            for im in (st.get("installed") or {}).get("models") or []:
+                mid = str(im.get("model") or "")
+                mname = str(im.get("model_name") or mid)
+                if mid and ("strata:" + mname) not in have:
+                    models.append({"name": "strata:" + mname, "provider": "strata",
+                                   "model": mname, "cloud": False})
+    except Exception:  # noqa: BLE001
+        pass
     return models
 
 

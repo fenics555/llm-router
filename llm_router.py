@@ -20,6 +20,7 @@ import datetime
 import json
 import os
 import re
+import psutil
 import shutil
 import subprocess
 import sys
@@ -515,6 +516,81 @@ def _strata_profile_model(profile):
         log("_strata_profile_model %s: %s" % (profile, exc))
         return ""
 
+def _port_pid(port):
+    try:
+        for c in psutil.net_connections(kind="tcp"):
+            if c.status == psutil.CONN_LISTEN and c.laddr and c.laddr.port == port and c.pid:
+                return c.pid
+    except Exception as exc:  # noqa: BLE001
+        log("_port_pid %d: %s" % (port, exc))
+    return None
+
+def _runtime_profile_from_pid(pid):
+    try:
+        txt = " ".join(psutil.Process(pid).cmdline())
+        m = re.search(r"runtime[\\/](.+?)-[0-9a-f]{8,}\.ready\.json", txt)
+        return m.group(1) if m else ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+def _stop_strata_cli():
+    """Остановить CLI-runtime, который занимает 18500 и не виден host-приложению."""
+    cmd = S.get("strata_cmd") or default_strata_cmd()
+    try:
+        subprocess.run(["cmd", "/c", cmd, "launch", "--stop"], stdin=subprocess.DEVNULL,
+                       capture_output=True, creationflags=CNW, timeout=60)
+    except Exception as exc:  # noqa: BLE001
+        log("_stop_strata_cli launch: %s" % exc)
+    pid = _port_pid(18500)
+    if pid:
+        prof = _runtime_profile_from_pid(pid)
+        if prof:
+            try:
+                subprocess.run(["cmd", "/c", cmd, "runtime", "stop", "--profile", prof],
+                               stdin=subprocess.DEVNULL, capture_output=True,
+                               creationflags=CNW, timeout=90)
+                log("_stop_strata_cli: runtime stop %s" % prof)
+            except Exception as exc:  # noqa: BLE001
+                log("_stop_strata_cli stop %s: %s" % (prof, exc))
+        time.sleep(3)
+        pid = _port_pid(18500)
+        if pid:
+            try:
+                proc = psutil.Process(pid)
+                for ch in proc.children(recursive=True):
+                    ch.terminate()
+                proc.terminate()
+                proc.wait(timeout=10)
+                log("_stop_strata_cli: terminated pid %d" % pid)
+            except Exception as exc:  # noqa: BLE001
+                log("_stop_strata_cli terminate: %s" % exc)
+    for _ in range(10):
+        if not _port_pid(18500):
+            return True
+        time.sleep(1)
+    return False
+
+def _start_strata_app():
+    if live_control_port():
+        return True
+    exe = os.path.expandvars(str(S.get("strata_app") or
+        r"%LOCALAPPDATA%\Programs\Strata\strata-desktop.exe"))
+    if not os.path.isfile(exe):
+        log("_start_strata_app: нет %s" % exe)
+        return False
+    try:
+        subprocess.Popen([exe], creationflags=CNW)
+        log("_start_strata_app: запущен")
+    except Exception as exc:  # noqa: BLE001
+        log("_start_strata_app: %s" % exc)
+        return False
+    for _ in range(45):
+        if live_control_port():
+            log("_start_strata_app: host поднялся")
+            return True
+        time.sleep(1)
+    return False
+
 def start_server(provider):
     """Тихий запуск сервера с управлением приоритетом."""
     try:
@@ -533,6 +609,8 @@ def start_server(provider):
                 fallback = os.path.expandvars(str(fallback))
                 log("server_start: профиль %s невалиден, автовосстановление из %s" % (profile, fallback))
                 _repair_profile(profile, fallback)
+            if not live_control_port() and not strata_alive():
+                _start_strata_app()
             if live_control_port():
                 tgt = _strata_profile_model(profile)
                 if tgt and ensure_strata_loaded(tgt):
@@ -1331,9 +1409,13 @@ def ensure_memory(provider):
 def ensure_strata_loaded(model):
     p = live_control_port()
     if not p:
-        # control-порт недоступен: сервер Strata сам грузит модель по требованию,
-        # ручное переключение невозможно — не мешаем проксированию.
-        return True
+        if strata_alive() or _port_pid(18500):
+            _stop_strata_cli()
+        if _start_strata_app():
+            p = live_control_port()
+        if not p:
+            log("ensure_strata_loaded: host недоступен, свитч невозможен")
+            return True
     base = "http://127.0.0.1:%d" % p
     st = _json_get(base + "/api/native", headers=auth())
     installed = (st.get("installed") or {}).get("models") or []

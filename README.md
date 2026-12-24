@@ -63,7 +63,7 @@ GitHub: `github.com/fenics555/llm-router` (приватный). В контур�
 | Автоприоритет | `BelowNormal` через `strata_low_prio.ps1` после загрузки Strata |
 | Динамический реестр провайдеров | `settings\settings.json` (Ollama, Strata, llama.cpp, облачные OpenAI-совместимые), новый провайдер = одна строка |
 | Статистика | `stats.json`: запросы, переключения памяти, ошибки, по провайдерам |
-| Лог | `D:\AI\log\llm_router\` (fallback `log\` рядом) |
+| Лог | `D:\AI\tmp\log\llm_router\` (fallback `log\` рядом) |
 | Авто-ротация логов | при старте и раз в 24 ч: удал `.log`/`.txt` старше 7 дней; активный лог >10 МБ → `.old` (перезапись предыдущего) |
 
 ## БЫСТРЫЙ СТАРТ
@@ -115,7 +115,7 @@ curl http://127.0.0.1:11510/api/chat -H "Content-Type: application/json" \
 
 ## ПЕРЕНОС
 Папка копируется целиком (движок + bat + README + пример настроек). Жёсткий путь дома — только для
-лога (`D:\AI\log\llm_router\`, fallback `log\` рядом). Проверка автономности:
+лога (`D:\AI\tmp\log\llm_router\`, fallback `log\` рядом). Проверка автономности:
 `python -c "import tool_contract as t; print(t.problems(r'<папка>'))"` → 0 ошибок.
 Секреты: `settings\settings.json` и `stats.json` в git не идут (`.gitignore`), носится
 `settings.example.json` без ключей.

@@ -14,7 +14,7 @@
     {"name": "port", "type": "int", "default": 11510, "desc": "HTTP-порт роутера"},
     {"name": "control_ports", "type": "list", "default": [47831, 8791], "desc": "control-порты Strata, живой определяется перебором"}
   ],
-  "outputs": {"log": "D:\\AI\\log\\llm_router\\ (fallback рядом: log\\)"},
+  "outputs": {"log": "D:\\AI\\tmp\\log\\llm_router\\ (fallback рядом: log\\)"},
   "settings": "settings\\settings.json",
   "deps": [],
   "approval": false,

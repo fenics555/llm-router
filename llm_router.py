@@ -92,6 +92,24 @@ def _invalidate(*keys):
 _DLOG = os.path.join("D:", os.sep, "AI", "log")
 LOG_DIR = os.path.join(_DLOG, "llm_router") if os.path.isdir(_DLOG) else os.path.join(HERE, "log")
 
+def log(line):
+    s = "[%s] %s" % (datetime.datetime.now().strftime("%H:%M:%S"), line)
+    try:
+        if _HL is not None:
+            _HL.emit("LLM", _home_level(line), "llm_router", "log", line)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        os.makedirs(LOG_DIR, exist_ok=True)
+        with open(os.path.join(LOG_DIR, "llm_router.log"), "a", encoding="utf-8") as fh:
+            fh.write(s + "\n")
+    except OSError:
+        pass
+    try:
+        print(s, flush=True)
+    except Exception:  # noqa: BLE001
+        pass
+
 def load_settings():
     try:
         with open(SETTINGS_PATH, "r", encoding="utf-8-sig") as fh:
@@ -113,24 +131,6 @@ if "error" in S:
         "ollama_base": "http://127.0.0.1:11434",
     }
 PORT = int(S.get("port", 11510))
-
-def log(line):
-    s = "[%s] %s" % (datetime.datetime.now().strftime("%H:%M:%S"), line)
-    try:
-        if _HL is not None:
-            _HL.emit("LLM", _home_level(line), "llm_router", "log", line)
-    except Exception:  # noqa: BLE001
-        pass
-    try:
-        os.makedirs(LOG_DIR, exist_ok=True)
-        with open(os.path.join(LOG_DIR, "llm_router.log"), "a", encoding="utf-8") as fh:
-            fh.write(s + "\n")
-    except OSError:
-        pass
-    try:
-        print(s, flush=True)
-    except Exception:  # noqa: BLE001
-        pass
 
 def _auto_rotate_logs(max_days=7, max_mb=10):
     try:

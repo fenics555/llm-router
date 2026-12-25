@@ -402,14 +402,20 @@ def h_self_test(cmd):
                 "error": "self_test full: нужен apply: true (живой тест с загрузкой VRAM)"}
     return engine.run_self_test(mode)
 
+_SINGLETON = None
+
+
 def build_api():
+    global API, _SINGLETON
+    if _SINGLETON is not None:
+        return _SINGLETON
     api = FileApi()
-    global API
-    API = api
+    API = _SINGLETON = api
     api.register("status", h_status, read=True)
     api.register("models_list", h_models_list, read=True)
     api.register("log_tail", h_log_tail, read=True)
     api.register("log_list", h_log_list, read=True)
+    api.register("log_clean", h_log_clean, read=False)
     api.register("settings_get", h_settings_get, read=True)
     api.register("health_check", h_health_check, read=True)
     api.register("hw_stats", h_hw_stats, read=True)
@@ -437,11 +443,15 @@ def build_api():
 API = build_api()
 
 if __name__ == "__main__":
+    t = API.start()
+    if t is False:
+        print("[llm_router_api] поллер уже запущен (PID %s), второй поллер не поднимается"
+              % API.lock_holder, flush=True)
+        sys.exit(2)
     print("[llm_router_api] сервер файлового API: %s (%d команд)"
           % (API.in_dir, len(API.commands)), flush=True)
     try:
-        while True:
-            API.poll_once()
-            time.sleep(API.poll)
+        t.join()
     except KeyboardInterrupt:
+        API.stop()
         print("[llm_router_api] STOP", flush=True)

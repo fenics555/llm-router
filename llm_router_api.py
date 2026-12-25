@@ -28,6 +28,10 @@ class FileApi:
         self.idle_max = 0.5
         self.keep_out = 200
         self.commands = {}
+        self.lock_path = os.path.join(os.path.dirname(self.in_dir), ".poller.lock")
+        self.lock_holder = None
+        self._stop = False
+        self._thread = None
         os.makedirs(self.in_dir, exist_ok=True)
         os.makedirs(self.out_dir, exist_ok=True)
         os.makedirs(os.path.dirname(self.settings_path), exist_ok=True)
@@ -142,13 +146,82 @@ class FileApi:
 
     def _loop(self):
         idle = self.poll
-        while True:
+        while not self._stop:
             n = self.poll_once()
             idle = self.poll if n else min(self.idle_max, idle * 2)
             time.sleep(idle)
 
+    def _pid_alive(self, pid):
+        try:
+            os.kill(int(pid), 0)
+            return True
+        except (OSError, ValueError):
+            return False
+
+    def _read_lock(self):
+        try:
+            with open(self.lock_path, "r", encoding="utf-8") as fh:
+                return json.load(fh)
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _write_lock(self):
+        rec = {"pid": os.getpid(), "started": time.strftime("%Y-%m-%d %H:%M:%S")}
+        try:
+            fd = os.open(self.lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(rec, ensure_ascii=False))
+            return rec
+        except FileExistsError:
+            return None
+        except OSError:
+            return None
+
+    def _force_lock(self):
+        rec = {"pid": os.getpid(), "started": time.strftime("%Y-%m-%d %H:%M:%S")}
+        try:
+            with open(self.lock_path, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(rec, ensure_ascii=False))
+            return rec
+        except OSError:
+            return None
+
     def start(self):
         import threading
+        rec = self._read_lock()
+        pid = int(rec.get("pid") or 0) if rec else 0
+        if pid and pid != os.getpid() and self._pid_alive(pid):
+            self.lock_holder = pid
+            self.log("poller lock жив (PID %s) -> отказ старта поллера" % pid)
+            return False
+        if pid == os.getpid():
+            self.lock_holder = pid
+        else:
+            rec = self._write_lock()
+            if rec is None:
+                rec = self._read_lock()
+                pid = int(rec.get("pid") or 0) if rec else 0
+                if pid and pid != os.getpid() and self._pid_alive(pid):
+                    self.lock_holder = pid
+                    return False
+                rec = self._force_lock()
+                if rec is None:
+                    return False
+            self.lock_holder = os.getpid()
+        if self._thread is not None and self._thread.is_alive():
+            return self._thread
+        self._stop = False
         t = threading.Thread(target=self._loop, daemon=True)
         t.start()
+        self._thread = t
         return t
+
+    def stop(self):
+        self._stop = True
+        rec = self._read_lock()
+        if rec is not None and int(rec.get("pid") or 0) == os.getpid():
+            try:
+                os.remove(self.lock_path)
+            except OSError:
+                pass
+        self.lock_holder = None

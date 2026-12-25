@@ -10,7 +10,6 @@ B/E: provider_add, provider_edit, model_switch, memory_free — write, толь�
 """
 import json
 import os
-import subprocess
 import sys
 import threading
 import time
@@ -19,6 +18,15 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from llm_router_api import FileApi  # noqa: E402  (адаптер импортирует каркас)
 import llm_router as engine  # noqa: E402
+
+# Мягкий необязательный мост в home_log (D:\AI\tools\agent). Нет модуля — работаем локально.
+try:
+    _HL_PATH = r"D:\AI\tools\agent"
+    if os.path.isdir(_HL_PATH) and _HL_PATH not in sys.path:
+        sys.path.insert(0, _HL_PATH)
+    import home_log as _HL  # noqa: E402
+except ImportError:
+    _HL = None
 
 def reload_settings(api):
     try:
@@ -41,6 +49,8 @@ def backup_settings(api):
             fh.write(raw)
         return stamp
     except OSError as exc:
+        if _HL is not None:
+            _HL.emit("LLM", "ERROR", "llm_router", "settings", "backup settings: %s" % exc)
         return None
 
 def save_settings(api, data):

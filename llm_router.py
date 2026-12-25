@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 r"""llm_router.py — ЕДИНЫЙ автономный AI-роутер дома (класс Г, программа №20).
 
 Наследник stand_gateway.py (логика перенесена, оригинал — в _pre\). Вход один:
@@ -103,8 +103,9 @@ def log(line):
         os.makedirs(LOG_DIR, exist_ok=True)
         with open(os.path.join(LOG_DIR, "llm_router.log"), "a", encoding="utf-8") as fh:
             fh.write(s + "\n")
-    except OSError:
-        pass
+    except OSError as exc:
+        if _HL is not None:
+            _HL.emit("LLM", "ERROR", "llm_router", "log", "journal append: %s" % exc)
     try:
         print(s, flush=True)
     except Exception:  # noqa: BLE001
@@ -172,8 +173,9 @@ def _stats_update(mutator):
             with open(tmp, "w", encoding="utf-8", newline="") as fh:
                 json.dump(st, fh, ensure_ascii=False)
             os.replace(tmp, STATS_PATH)
-        except OSError:
-            pass
+        except OSError as exc:
+            if _HL is not None:
+                _HL.emit("LLM", "ERROR", "llm_router", "stats", "stats save: %s" % exc)
 
 def bump(event, provider=""):
     def upd(st):
@@ -2325,8 +2327,9 @@ class Router(BaseHTTPRequestHandler):
         try:
             for ch in chunks:
                 self.wfile.write(ch)
-        except (BrokenPipeError, ConnectionResetError, OSError):
-            pass
+        except (BrokenPipeError, ConnectionResetError, OSError) as exc:
+            if _HL is not None:
+                _HL.emit("LLM", "WARN", "llm_router", "response", "stream write closed: %s" % exc)
         finally:
             _close = getattr(chunks, "close", None)
             if _close:

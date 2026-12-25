@@ -11,9 +11,19 @@ _purge_stale_in(600); out — ротор keep_out=200; журнал не тро�
 """
 import json
 import os
+import sys
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+
+# Мягкий необязательный мост в home_log (D:\AI\tools\agent). Нет модуля — работаем локально.
+try:
+    _HL_PATH = r"D:\AI\tools\agent"
+    if os.path.isdir(_HL_PATH) and _HL_PATH not in sys.path:
+        sys.path.insert(0, _HL_PATH)
+    import home_log as _HL  # noqa: E402
+except ImportError:
+    _HL = None
 
 
 class FileApi:
@@ -57,8 +67,9 @@ class FileApi:
         try:
             with open(self.journal, "a", encoding="utf-8") as fh:
                 fh.write("[%s] %s\n" % (time.strftime("%H:%M:%S"), line))
-        except OSError:
-            pass
+        except OSError as exc:
+            if _HL is not None:
+                _HL.emit("LLM", "ERROR", "llm_router", "journal", "journal write: %s" % exc)
 
     def _answer(self, fname, obj):
         tmp = os.path.join(self.out_dir, fname + ".tmp")
@@ -172,9 +183,13 @@ class FileApi:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 fh.write(json.dumps(rec, ensure_ascii=False))
             return rec
-        except FileExistsError:
+        except FileExistsError as exc:
+            if _HL is not None:
+                _HL.emit("LLM", "WARN", "llm_router", "lock", "lock held: %s" % exc)
             return None
-        except OSError:
+        except OSError as exc:
+            if _HL is not None:
+                _HL.emit("LLM", "ERROR", "llm_router", "lock", "lock write: %s" % exc)
             return None
 
     def _force_lock(self):
@@ -183,7 +198,9 @@ class FileApi:
             with open(self.lock_path, "w", encoding="utf-8") as fh:
                 fh.write(json.dumps(rec, ensure_ascii=False))
             return rec
-        except OSError:
+        except OSError as exc:
+            if _HL is not None:
+                _HL.emit("LLM", "ERROR", "llm_router", "lock", "force lock write: %s" % exc)
             return None
 
     def start(self):

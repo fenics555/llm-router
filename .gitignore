@@ -6,6 +6,7 @@ api/out/*
 _pre/*
 __pycache__/
 *.bak*
+log/*.log
 stats.json
 # секреты: живые настройки с ключами не в git — только шаблон без ключей
 settings/settings.json

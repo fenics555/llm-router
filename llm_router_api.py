@@ -116,7 +116,7 @@ class FileApi:
                 with open(os.path.join(self.in_dir, fname), "r", encoding="utf-8") as fh:
                     cmd = json.load(fh)
             except Exception as exc:  # noqa: BLE001
-                self.log("битый JSON: %s" % fname)
+                self.log("битый JSON: %s: %s" % (fname, exc))
                 self._unlink(fname)
                 processed += 1
                 continue

@@ -89,27 +89,18 @@ def _invalidate(*keys):
         for k in keys:
             _CACHE.pop(k, None)
 
-_DLOG = os.path.join("D:", os.sep, "AI", "log")
-LOG_DIR = os.path.join(_DLOG, "llm_router") if os.path.isdir(_DLOG) else os.path.join(HERE, "log")
+LOG_DIR = os.path.join("D:", os.sep, "AI", "tmp", "log", "llm_router")
 
 def log(line):
     s = "[%s] %s" % (datetime.datetime.now().strftime("%H:%M:%S"), line)
-    try:
-        if _HL is not None:
+    if _HL is not None:
+        try:
             _HL.emit("LLM", _home_level(line), "llm_router", "log", line)
-    except Exception:  # noqa: BLE001
-        pass
-    try:
-        os.makedirs(LOG_DIR, exist_ok=True)
-        with open(os.path.join(LOG_DIR, "llm_router.log"), "a", encoding="utf-8") as fh:
-            fh.write(s + "\n")
-    except OSError as exc:
-        if _HL is not None:
-            _HL.emit("LLM", "ERROR", "llm_router", "log", "journal append: %s" % exc)
-    try:
-        print(s, flush=True)
-    except Exception:  # noqa: BLE001
-        pass
+            return
+        except Exception as exc:  # noqa: BLE001
+            print(s + " | home_log emit error: %s" % exc, file=sys.stderr, flush=True)
+    else:
+        print(s, file=sys.stderr, flush=True)
 
 def load_settings():
     try:
@@ -444,7 +435,6 @@ def strata_server_up():
         return True
     if not start_server("strata"):
         return False
-    base = strata_base()
     wait = int(S.get("strata_boot_wait", 600))
     t0 = time.time()
     while time.time() - t0 < wait:
@@ -1146,7 +1136,6 @@ def gpu_pct_max(mapping):
 def hw_stats(cmd=None):
     cached = _hw_cache_get("hw")
     if cached is None:
-        sources = {}
         pct_map = None
         pct_src = None
         for lvl in ("pdh", "wmi"):
@@ -1763,7 +1752,6 @@ def run_self_test(mode="fast"):
                     break
         if not model and name == "strata":
             model = "qwen3.8-flash-next-iq2_xs"
-        v0 = vram_used_mib()
         try:
             started = start_backend(name) if name == "ollama" else start_server(name)
         except Exception as exc:  # noqa: BLE001
